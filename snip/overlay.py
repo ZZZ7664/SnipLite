@@ -330,7 +330,9 @@ class CaptureOverlay(QWidget):
 
         self._ctrl_mode = True
         self._ctrl_hint = ""
+        # 工具条是独立置顶小窗，遮罩隐藏后它可能残留在屏幕上，先挪到屏幕外
         self.bar.hide()
+        self.bar.move(-20000, -20000)
 
         # 遮罩是不透明窗口，会挡住 UIA，控件模式下临时让位给高亮层
         self.hide()

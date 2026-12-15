@@ -195,4 +195,6 @@ class GlobalHooks(QThread):
                 ctypes.windll.user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         except Exception:
             pass
-        self.wait(1500)
+        # 只等一小会儿：这个调用出现在主线程里（选中控件后要立刻收尾），
+        # 等太久会让界面卡顿，也会拖慢正在派发的钩子事件
+        self.wait(600)

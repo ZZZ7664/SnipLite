@@ -64,6 +64,7 @@ def s3():
     print("识别:", co._info.control_type, co._info.name[:12], co._rect_logical().getRect())
     print("窗口:", co.width(), co.height(), "dark null=", co._dark_pm.isNull(),
           co._dark_pm.size(), "alpha=", co._dark_pm.toImage().pixelColor(60, 600).alpha())
+    print("工具条可见:", ov.bar.isVisible(), "overlay 可见:", ov.isVisible())
     co.grab().save(os.path.join(ROOT, "tests", "out_co_grab.png"))
     img, _, _ = grab_virtual_desktop()
     img.save(os.path.join(ROOT, "tests", "out_co_screen.png"))
