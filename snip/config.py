@@ -16,7 +16,6 @@ DEFAULT_CONFIG = {
     # 全局热键
     "hotkey_capture": "F1",      # 开始截图
     "hotkey_pin": "F3",          # 把剪贴板图片贴到屏幕
-    "hotkey_control": "Alt+X",   # 控件拾取：识别控件 / 截取控件 / 取文字
     # 行为
     "auto_copy": True,           # 回车/双击完成后自动复制到剪贴板
     "capture_delay_ms": 150,     # 截图前等待窗口隐藏的毫秒数

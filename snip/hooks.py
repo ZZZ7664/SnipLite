@@ -25,6 +25,7 @@ WM_QUIT = 0x0012
 
 VK_ESCAPE = 0x1B
 VK_RETURN = 0x0D
+VK_TAB = 0x09
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -64,6 +65,7 @@ class GlobalHooks(QThread):
         self._kb_hook = 0
         self._refs = []
         self.eat_clicks = True
+        self.eat_keys = True
         self._cross_cursor = 0
 
     # ---------- 线程 ----------
@@ -136,10 +138,15 @@ class GlobalHooks(QThread):
         def kb_proc(n_code, w_param, l_param):
             try:
                 if n_code == HC_ACTION and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if not self.eat_keys:
+                        return user32.CallNextHookEx(None, n_code, w_param, l_param)
                     kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     vk = int(kb.vkCode)
                     ctrl = bool(user32.GetKeyState(0x11) & 0x8000)
                     if vk == VK_ESCAPE:
+                        self.key_down.emit(vk, ctrl)
+                        return 1
+                    if vk == VK_TAB:
                         self.key_down.emit(vk, ctrl)
                         return 1
                     if ctrl and vk == ord("C"):

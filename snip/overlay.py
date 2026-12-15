@@ -1,7 +1,10 @@
-"""截图遮罩窗口：全屏取景、选区调整、放大镜、工具栏、标注绘制。"""
+"""截图遮罩窗口：全屏取景、选区调整、放大镜、工具栏、标注绘制、控件拾取。"""
 from __future__ import annotations
 
+import ctypes
 import os
+import time
+from ctypes import wintypes
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
@@ -30,6 +33,8 @@ from PySide6.QtWidgets import (
 )
 
 from .config import Config, ensure_save_dir
+from . import uia
+from .hooks import GlobalHooks, VK_ESCAPE, VK_RETURN
 from .icons import SVGS, icon_from_svg
 from .shapes import (
     MosaicShape,
@@ -277,6 +282,12 @@ class CaptureOverlay(QWidget):
         self._editor_pos = QPoint()
         self._last_global = QRect()
 
+        # 控件模式（Tab 切换）：高亮与查询交给 control_overlay.ControlOverlay
+        self._ctrl_mode = False
+        self._ctrl_overlay = None
+        self._ctrl_hint = ""
+        self._hint_ts = 0.0
+
         self.bar = CaptureBar(str(cfg["default_color"]), self)
         self.bar.hide()
         self.bar.triggered.connect(self._on_bar)
@@ -297,11 +308,108 @@ class CaptureOverlay(QWidget):
         p.end()
         return dark
 
+    # ---------- 控件模式 ----------
+
+    def toggle_control_mode(self) -> None:
+        """Tab：在普通选区和控件识别之间切换。"""
+        if self._ctrl_mode:
+            self._exit_control_mode()
+        else:
+            self._enter_control_mode()
+
+    def _enter_control_mode(self) -> None:
+        if not uia.available():
+            self._ctrl_hint = f"控件识别不可用：{uia.last_error() or '未知原因'}"
+            self._hint_ts = time.monotonic()
+            self.update()
+            QTimer.singleShot(2200, self._clear_ctrl_hint)
+            return
+        if self._editor is not None:
+            self._close_editor()
+        from .control_overlay import ControlOverlay
+
+        self._ctrl_mode = True
+        self._ctrl_hint = ""
+        self.bar.hide()
+
+        # 遮罩是不透明窗口，会挡住 UIA，控件模式下临时让位给高亮层
+        self.hide()
+        co = ControlOverlay(self._base_pm, self._dark_pm, self._rect, self._dpr)
+        co.picked.connect(self._on_ctrl_picked)
+        co.dismissed.connect(self._on_ctrl_dismissed)
+        self._ctrl_overlay = co
+        co.start()
+
+    def _exit_control_mode(self) -> None:
+        if not self._ctrl_mode:
+            return
+        self._ctrl_mode = False
+        co, self._ctrl_overlay = self._ctrl_overlay, None
+        if co is not None:
+            try:
+                co.picked.disconnect()
+            except Exception:
+                pass
+            try:
+                co.dismissed.disconnect()
+            except Exception:
+                pass
+            try:
+                co.close()
+            except Exception:
+                pass
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        if self._state == "ready":
+            self._position_bar()
+            self.bar.show()
+            self.bar.raise_()
+        self.update()
+
+    def _on_ctrl_picked(self, r: QRect) -> None:
+        """控件高亮层选中了某块控件：关掉它，把这块区域变成截图选区。"""
+        self._ctrl_mode = False
+        co, self._ctrl_overlay = self._ctrl_overlay, None
+        if co is not None:
+            try:
+                co.close()
+            except Exception:
+                pass
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        if r.isEmpty():
+            return
+        self._sel = r.intersected(QRect(0, 0, self.width(), self.height()))
+        self._state = "ready"
+        self._shapes.clear()
+        self._redo.clear()
+        self._current = None
+        self._number_counter = 0
+        self._position_bar()
+        self.bar.show()
+        self.bar.raise_()
+        self.update()
+
+    def _on_ctrl_dismissed(self) -> None:
+        """Tab / Esc 从控件模式退回选区模式。"""
+        self._exit_control_mode()
+
+    def _clear_ctrl_hint(self) -> None:
+        if time.monotonic() - self._hint_ts > 1.6:
+            self._ctrl_hint = ""
+            self.update()
+
     # ---------- 绘制 ----------
 
     def paintEvent(self, e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
         full = QRectF(0, 0, self.width(), self.height())
 
         if self._state == "idle":
@@ -752,11 +860,21 @@ class CaptureOverlay(QWidget):
 
     # ---------- 键盘 ----------
 
+    def focusNextPrevChild(self, next: bool) -> bool:
+        # 不让 Tab 被焦点切换吃掉，留给控件模式
+        return False
+
     def keyPressEvent(self, e: QKeyEvent) -> None:
         key = e.key()
         mods = e.modifiers()
         ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        # Tab 切换控件模式（控件模式下由全局钩子接管，这里只是兜底）
+        if key == Qt.Key.Key_Tab and not (ctrl or bool(mods & Qt.KeyboardModifier.AltModifier)):
+            if self._editor is None:
+                self.toggle_control_mode()
+            return
 
         if key == Qt.Key.Key_Escape:
             if self._current is not None:
@@ -940,4 +1058,11 @@ class CaptureOverlay(QWidget):
 
     def closeEvent(self, e) -> None:
         self._close_editor()
+        co, self._ctrl_overlay = self._ctrl_overlay, None
+        if co is not None:
+            try:
+                co.close()
+            except Exception:
+                pass
+        self._ctrl_mode = False
         super().closeEvent(e)

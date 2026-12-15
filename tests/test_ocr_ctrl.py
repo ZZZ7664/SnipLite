@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from PySide6.QtCore import QRect, Qt, QTimer
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 
 app = QApplication(sys.argv)
@@ -17,7 +17,6 @@ app = QApplication(sys.argv)
 from snip import ocr, uia  # noqa: E402
 from snip.ocr import OcrWorker  # noqa: E402
 from snip.ocr_panel import OcrPanel  # noqa: E402
-from snip.control_picker import ControlPicker, make_click_through  # noqa: E402
 
 ok = True
 
@@ -112,26 +111,31 @@ pimg.save(out_panel)
 check("面板截图保存", os.path.exists(out_panel), out_panel)
 panel.close()
 
-# ---------- 5. 控件拾取窗口绘制 ----------
-picker = ControlPicker()
-picker.setGeometry(0, 0, 900, 600)
-picker._vrect = picker.geometry()
-picker._dpr = 1.0
-picker._pos = type(picker._pos)(260, 180)
-picker._info = uia.ControlInfo(
+# ---------- 5. 控件识别层绘制 ----------
+from snip.control_overlay import ControlOverlay  # noqa: E402
+
+W2, H2 = 900, 600
+base_pm = QPixmap(W2, H2)
+base_pm.fill(QColor("#f0f0f0"))
+dark_pm = QPixmap(W2, H2)
+dark_pm.fill(QColor("#303030"))
+co = ControlOverlay(base_pm, dark_pm, QRect(0, 0, W2, H2), 1.0)
+co._info = uia.ControlInfo(
     control_type="ButtonControl", type_cn="按钮", name="登录",
     class_name="Button", automation_id="btnLogin",
     rect=(120, 120, 420, 200), text="登录", text_source="Name",
 )
-picker._chain = [None, None, None]
-picker._idx = 1
-pimg2 = QImage(900, 600, QImage.Format.Format_ARGB32)
+co._chain = [None, None, None]
+co._idx = 1
+pimg2 = QImage(W2, H2, QImage.Format.Format_ARGB32)
 pimg2.fill(Qt.GlobalColor.black)
-picker.render(pimg2)
-check("拾取窗口渲染", not pimg2.isNull())
+co.render(pimg2)
+check("控件层渲染", not pimg2.isNull())
+check("控件矩形换算", co._rect_logical() == QRect(120, 120, 300, 80),
+      str(co._rect_logical().getRect()))
 out_pick = os.path.join(ROOT, "tests", "out_picker.png")
 pimg2.save(out_pick)
-check("拾取窗口截图保存", os.path.exists(out_pick), out_pick)
+check("控件层截图保存", os.path.exists(out_pick), out_pick)
 
 # ---------- 6. 截图界面上的 OCR 动作 ----------
 from snip.config import Config  # noqa: E402

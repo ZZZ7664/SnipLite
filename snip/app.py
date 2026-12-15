@@ -30,8 +30,6 @@ from PySide6.QtWidgets import (
 from .config import APP_TITLE, APP_NAME, VERSION, Config, ensure_save_dir
 from .icons import app_icon
 from . import ocr as ocr_mod
-from . import uia
-from .control_picker import ControlPicker
 from .ocr_panel import OcrPanel
 from .ocr import OcrWorker
 from .overlay import CaptureOverlay, grab_virtual_desktop
@@ -40,7 +38,6 @@ from .winutil import EscapeWatcher, HotkeyThread
 
 HOTKEY_CAPTURE = 1
 HOTKEY_PIN = 2
-HOTKEY_CONTROL = 3
 
 MENU_STYLE = (
     "QMenu { background:#2b2b2b; color:#e8e8e8; border:1px solid #4d4d4d; padding:4px; }"
@@ -84,10 +81,6 @@ class SettingsDialog(QDialog):
         self.ed_capture.setClearButtonEnabled(True)
         self.ed_pin = QKeySequenceEdit(QKeySequence(cfg["hotkey_pin"]))
         self.ed_pin.setClearButtonEnabled(True)
-        self.ed_control = QKeySequenceEdit(
-            QKeySequence(str(cfg.get("hotkey_control", "Alt+X")))
-        )
-        self.ed_control.setClearButtonEnabled(True)
 
         self.ed_dir = QLineEdit(str(cfg["save_dir"]))
         btn_browse = QPushButton("浏览")
@@ -131,7 +124,6 @@ class SettingsDialog(QDialog):
 
         form.addRow("截图热键", self.ed_capture)
         form.addRow("贴图热键", self.ed_pin)
-        form.addRow("控件拾取热键", self.ed_control)
         form.addRow("保存目录", w_dir)
         form.addRow("马赛克颗粒", self.sp_block)
         form.addRow("描边宽度", self.sp_width)
@@ -170,7 +162,6 @@ class SettingsDialog(QDialog):
         return {
             "hotkey_capture": self.ed_capture.keySequence().toString() or "F1",
             "hotkey_pin": self.ed_pin.keySequence().toString() or "F3",
-            "hotkey_control": self.ed_control.keySequence().toString() or "Alt+X",
             "save_dir": self.ed_dir.text().strip(),
             "mosaic_block": self.sp_block.value(),
             "stroke_width": self.sp_width.value(),
@@ -196,13 +187,12 @@ class SnipLiteApp(QObject):
         self._hk: HotkeyThread | None = None
         self._esc: EscapeWatcher | None = None
 
-        # OCR / 控件拾取
+        # OCR
         self._ocr = OcrWorker(self)
         self._ocr.finished.connect(self._on_ocr_finished)
         self._ocr.failed.connect(self._on_ocr_failed)
         self._ocr_title = "识别结果"
         self._ocr_panel: OcrPanel | None = None
-        self._picker: ControlPicker | None = None
 
         self._build_tray()
         self._start_hotkeys()
@@ -229,8 +219,6 @@ class SnipLiteApp(QObject):
         act_pin = add("贴图到屏幕", self.pin_from_clipboard)
         act_pin.setShortcut(QKeySequence(self.cfg["hotkey_pin"]))
         menu.addSeparator()
-        act_ctl = add("控件拾取（截控件／取文字）", self.start_control_pick)
-        act_ctl.setShortcut(QKeySequence(str(self.cfg.get("hotkey_control", "Alt+X"))))
         add("识别剪贴板图片文字", self.ocr_from_clipboard)
         menu.addSeparator()
         add("打开保存目录", self.open_save_dir)
@@ -247,9 +235,8 @@ class SnipLiteApp(QObject):
     def _show_startup_tip(self) -> None:
         self.tray.showMessage(
             APP_NAME,
-            f"已在后台运行。按 {self.cfg['hotkey_capture']} 开始截图，"
-            f"{self.cfg['hotkey_pin']} 把剪贴板图片贴到屏幕，"
-            f"{self.cfg.get('hotkey_control', 'Alt+X')} 进入控件拾取。",
+            f"已在后台运行。按 {self.cfg['hotkey_capture']} 开始截图（按 Tab 可切换控件识别），"
+            f"{self.cfg['hotkey_pin']} 把剪贴板图片贴到屏幕。",
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -267,7 +254,6 @@ class SnipLiteApp(QObject):
         bindings = [
             (HOTKEY_CAPTURE, str(self.cfg["hotkey_capture"])),
             (HOTKEY_PIN, str(self.cfg["hotkey_pin"])),
-            (HOTKEY_CONTROL, str(self.cfg.get("hotkey_control", "Alt+X"))),
         ]
         self._hk = HotkeyThread(bindings)
         self._hk.triggered.connect(self._on_hotkey)
@@ -279,13 +265,10 @@ class SnipLiteApp(QObject):
             self.capture()
         elif hid == HOTKEY_PIN:
             self.pin_from_clipboard()
-        elif hid == HOTKEY_CONTROL:
-            self.start_control_pick()
 
     def _on_hotkey_failed(self, ids: list) -> None:
         names = {HOTKEY_CAPTURE: self.cfg["hotkey_capture"],
-                 HOTKEY_PIN: self.cfg["hotkey_pin"],
-                 HOTKEY_CONTROL: self.cfg.get("hotkey_control", "Alt+X")}
+                 HOTKEY_PIN: self.cfg["hotkey_pin"]}
         lost = "、".join(str(names.get(i, i)) for i in ids)
         self.tray.showMessage(
             APP_NAME,
@@ -519,81 +502,6 @@ class SnipLiteApp(QObject):
     def _on_ocr_panel_closed(self) -> None:
         self._ocr_panel = None
 
-    # ---------- 控件拾取 ----------
-
-    def start_control_pick(self) -> None:
-        if self._picker is not None:
-            return
-        if not uia.available():
-            self.tray.showMessage(
-                APP_NAME,
-                f"控件识别不可用：{uia.last_error() or '未知原因'}",
-                QSystemTrayIcon.MessageIcon.Warning, 5000,
-            )
-            return
-        self._hide_pins_for_capture()
-        picker = ControlPicker()
-        picker.finished.connect(self._on_picker_finished)
-        self._picker = picker
-        picker.start()
-
-    def _on_picker_finished(self, action: str, payload) -> None:
-        self._restore_pins()
-        picker = self._picker
-        self._picker = None
-        if picker is not None:
-            try:
-                picker.deleteLater()
-            except RuntimeError:
-                pass
-        if action == "cancel" or payload is None:
-            return
-        try:
-            if action == "capture":
-                img, info = payload
-                QApplication.clipboard().setImage(img)
-                self.tray.showMessage(
-                    APP_NAME,
-                    f"已复制控件截图 {img.width()}×{img.height()}：{info.summary()}",
-                    QSystemTrayIcon.MessageIcon.Information, 2500,
-                )
-            elif action == "save":
-                img, info = payload
-                self._save_control_image(img, info)
-            elif action == "text":
-                text, info = payload
-                QApplication.clipboard().setText(text)
-                head = text.replace("\n", " ").strip()
-                if len(head) > 40:
-                    head = head[:40] + "…"
-                self.tray.showMessage(
-                    APP_NAME,
-                    f"已复制控件文字（{len(text)} 字符）：{head}",
-                    QSystemTrayIcon.MessageIcon.Information, 3000,
-                )
-            elif action == "ocr":
-                img, info = payload
-                self._run_ocr(img, f"控件文字 · {info.summary()}")
-        except Exception:
-            traceback.print_exc()
-
-    def _save_control_image(self, img: QImage, info) -> None:
-        folder = ensure_save_dir(self.cfg)
-        name = info.type_cn or "控件"
-        from datetime import datetime
-
-        path, _ = QFileDialog.getSaveFileName(
-            None, "保存控件截图",
-            os.path.join(str(folder), f"控件_{datetime.now():%Y%m%d_%H%M%S}.png"),
-            "PNG 图片 (*.png);;JPEG 图片 (*.jpg)",
-        )
-        if not path:
-            return
-        if img.save(path):
-            QApplication.clipboard().setImage(img)
-            self.tray.showMessage(APP_NAME, f"已保存并复制：{path}",
-                                  QSystemTrayIcon.MessageIcon.Information, 2500)
-
     # ---------- 菜单动作 ----------
 
     def open_save_dir(self) -> None:
@@ -630,25 +538,19 @@ class SnipLiteApp(QObject):
         box.setWindowIcon(app_icon())
         box.setText(f"<b>SnipLite {VERSION}</b><br>轻量截图 / 贴图 / 文字识别工具")
         box.setInformativeText(
-            "截图：{cap}　　贴图：{pin}　　控件拾取：{ctl}<br><br>"
+            "截图：{cap}　　贴图：{pin}<br><br>"
             "选区后：双击或 Ctrl+C 复制，Ctrl+S 保存，Ctrl+T 贴图，"
             "Ctrl+O 识别文字，Esc 退出。<br>"
             "标注：矩形/椭圆/箭头/画笔/荧光笔/文字/马赛克/序号，Ctrl+Z 撤销。<br>"
-            "贴图：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击或 Esc 关闭。<br>"
-            "控件拾取：左键截取控件，Ctrl+C 复制控件文字，滚轮切换层级，Esc 退出。".format(
+            "控件识别：截图界面按 Tab 切换，单击选中控件，Ctrl+C 复制控件文字，"
+            "右键查看详情，滚轮切换层级。<br>"
+            "贴图：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击或 Esc 关闭。".format(
                 cap=self.cfg["hotkey_capture"], pin=self.cfg["hotkey_pin"],
-                ctl=self.cfg.get("hotkey_control", "Alt+X"),
             )
         )
         box.exec()
 
     def quit(self) -> None:
-        if self._picker is not None:
-            try:
-                self._picker.close()
-            except Exception:
-                pass
-            self._picker = None
         if self._ocr_panel is not None:
             try:
                 self._ocr_panel.close()
