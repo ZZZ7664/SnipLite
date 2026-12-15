@@ -1,0 +1,943 @@
+"""截图遮罩窗口：全屏取景、选区调整、放大镜、工具栏、标注绘制。"""
+from __future__ import annotations
+
+import os
+from datetime import datetime
+
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QImage,
+    QKeyEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QColorDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLineEdit,
+    QToolButton,
+    QWidget,
+)
+
+from .config import Config, ensure_save_dir
+from .icons import SVGS, icon_from_svg
+from .shapes import (
+    MosaicShape,
+    NumberShape,
+    PenShape,
+    Shape,
+    TextShape,
+    TOOL_CLASS,
+    render_shapes,
+)
+
+ACCENT = "#e8443a"
+HANDLE_SIZE = 6
+TOOL_DEFS = [
+    ("rect", "矩形"),
+    ("ellipse", "椭圆"),
+    ("arrow", "箭头"),
+    ("pen", "画笔"),
+    ("highlight", "荧光笔"),
+    ("text", "文字"),
+    ("mosaic", "马赛克"),
+    ("number", "序号"),
+]
+TAIL_DEFS = [
+    ("ocr", "识别文字  Ctrl+O"),
+    ("close", "取消  Esc"),
+    ("save", "保存  Ctrl+S"),
+    ("pin", "贴图  F3"),
+    ("copy", "复制  Ctrl+C / 双击"),
+]
+
+TOOL_KEYS = {
+    "R": "rect", "E": "ellipse", "A": "arrow", "P": "pen",
+    "H": "highlight", "T": "text", "M": "mosaic", "N": "number",
+}
+
+
+def grab_virtual_desktop() -> tuple[QImage, QRect, float]:
+    """抓取整个虚拟桌面，返回 (物理像素图像, 逻辑桌面矩形, dpr)。"""
+    screens = QGuiApplication.screens()
+    if not screens:
+        return QImage(), QRect(), 1.0
+    rect = QRect()
+    for s in screens:
+        rect = s.geometry() if rect.isNull() else rect.united(s.geometry())
+    dpr = 1.0
+    for s in screens:
+        dpr = max(dpr, float(s.devicePixelRatio()))
+    dpr = max(1.0, dpr)
+    w = max(1, int(round(rect.width() * dpr)))
+    h = max(1, int(round(rect.height() * dpr)))
+    canvas = QImage(w, h, QImage.Format.Format_RGB32)
+    canvas.fill(QColor("#000000"))
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    for s in screens:
+        pm = s.grabWindow(0)
+        if pm.isNull():
+            continue
+        g = s.geometry()
+        target = QRectF(
+            (g.x() - rect.x()) * dpr, (g.y() - rect.y()) * dpr,
+            g.width() * dpr, g.height() * dpr,
+        )
+        p.drawPixmap(target, pm, QRectF(pm.rect()))
+    p.end()
+    # 供 MosaicShape 读取像素比例；绘制阶段已结束，不影响坐标
+    canvas.setDevicePixelRatio(dpr)
+    return canvas, rect, dpr
+
+
+class CaptureBar(QFrame):
+    """截图工具条。"""
+
+    triggered = Signal(str)
+
+    def __init__(self, color: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("bar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            """
+            QFrame#bar {
+                background: #2b2b2b;
+                border: 1px solid #4d4d4d;
+                border-radius: 8px;
+            }
+            QToolButton {
+                border: none;
+                border-radius: 5px;
+                padding: 2px;
+                background: transparent;
+            }
+            QToolButton:hover { background: #474747; }
+            QToolButton:checked { background: #e8443a; }
+            QFrame#sep { background: #4d4d4d; max-width: 1px; }
+            """
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(1)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._tool_buttons: dict[str, QToolButton] = {}
+        self._color = color
+
+        for name, tip in TOOL_DEFS:
+            btn = self._make_button(name, tip)
+            btn.setCheckable(True)
+            self._group.addButton(btn)
+            self._tool_buttons[name] = btn
+            lay.addWidget(btn)
+
+        self._color_btn = QToolButton(self)
+        self._color_btn.setToolTip("颜色")
+        self._color_btn.setFixedSize(30, 30)
+        self._color_btn.clicked.connect(self._pick_color)
+        lay.addWidget(self._color_btn)
+        self._refresh_color_button()
+
+        lay.addWidget(self._separator())
+        for name, tip in (("undo", "撤销  Ctrl+Z"), ("redo", "重做  Ctrl+Y")):
+            btn = self._make_button(name, tip)
+            self._tool_buttons[name] = btn
+            lay.addWidget(btn)
+        lay.addWidget(self._separator())
+        for name, tip in TAIL_DEFS:
+            lay.addWidget(self._make_button(name, tip))
+
+        self._tool_buttons["undo"].clicked.connect(lambda: self.triggered.emit("undo"))
+        self._tool_buttons["redo"].clicked.connect(lambda: self.triggered.emit("redo"))
+
+    def _make_button(self, name: str, tip: str) -> QToolButton:
+        btn = QToolButton(self)
+        btn.setToolTip(tip)
+        btn.setFixedSize(30, 30)
+        btn.setIconSize(self._icon_size())
+        btn.setIcon(icon_from_svg(SVGS[name], "#dcdcdc", 20))
+        btn.clicked.connect(lambda: self.triggered.emit(name))
+        return btn
+
+    @staticmethod
+    def _icon_size():
+        from PySide6.QtCore import QSize
+        return QSize(18, 18)
+
+    def _separator(self) -> QFrame:
+        f = QFrame(self)
+        f.setObjectName("sep")
+        f.setFixedWidth(1)
+        f.setFixedHeight(20)
+        return f
+
+    def _refresh_color_button(self) -> None:
+        from PySide6.QtCore import QSize
+        pm = QPixmap(36, 36)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(QColor(self._color))
+        p.setPen(QPen(QColor("#f2f2f2"), 3))
+        p.drawEllipse(QRectF(5, 5, 26, 26))
+        p.end()
+        pm.setDevicePixelRatio(2)
+        from PySide6.QtGui import QIcon
+        self._color_btn.setIcon(QIcon(pm))
+        self._color_btn.setIconSize(QSize(18, 18))
+
+    def _pick_color(self) -> None:
+        # 遮罩窗口是置顶的，颜色对话框必须同样置顶，否则会被挡住
+        dlg = QColorDialog(QColor(self._color), self.window())
+        dlg.setWindowTitle("选择标注颜色")
+        dlg.setOption(QColorDialog.ColorDialogOption.DontUseNativeDialog, True)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.setStyleSheet(
+            "QColorDialog { background:#2b2b2b; }"
+            "QLabel { color:#e8e8e8; }"
+            "QPushButton { background:#3a3a3a; color:#e8e8e8; border:1px solid #505050;"
+            " border-radius:5px; padding:4px 14px; }"
+            "QPushButton:hover { background:#474747; }"
+        )
+        if dlg.exec() == QColorDialog.DialogCode.Accepted:
+            c = dlg.currentColor()
+            if c.isValid():
+                self._color = c.name()
+                self._refresh_color_button()
+                self.triggered.emit("color_changed")
+
+    def color(self) -> str:
+        return self._color
+
+    def set_tool(self, tool: str | None) -> None:
+        for name, btn in self._tool_buttons.items():
+            btn.setChecked(name == tool)
+        if tool is None:
+            self._group.setExclusive(False)
+            for btn in self._group.buttons():
+                btn.setChecked(False)
+            self._group.setExclusive(True)
+
+
+class CaptureOverlay(QWidget):
+    """全屏截图遮罩。finished 信号携带 (QImage, 动作)。"""
+
+    finished = Signal(object, str)
+
+    def __init__(self, base: QImage, rect: QRect, cfg: Config, dpr: float = 1.0) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setMouseTracking(True)
+        self.setGeometry(rect)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+        self._cfg = cfg
+        self._base = base
+        self._dpr = dpr or 1.0
+        self._rect = rect
+        self._dark = self._make_dark(base, int(cfg["mask_alpha"]))
+        # QPixmap 在 Windows 上是原生位图，逐帧绘制比 QImage 快一个量级
+        self._base_pm = QPixmap.fromImage(base)
+        self._dark_pm = QPixmap.fromImage(self._dark)
+
+        self._state = "idle"
+        self._start = QPoint()
+        self._cur = QPoint()
+        self._sel = QRect()
+        self._cursor_pos = QPoint(-100, -100)
+
+        self._shapes: list[Shape] = []
+        self._redo: list[Shape] = []
+        self._current: Shape | None = None
+        self._tool: str | None = None
+        self._number_counter = 0
+        self._resize_mode: str | None = None
+        self._drag_origin = QPoint()
+        self._sel_origin = QRect()
+
+        self._editor: QLineEdit | None = None
+        self._editor_pos = QPoint()
+        self._last_global = QRect()
+
+        self.bar = CaptureBar(str(cfg["default_color"]), self)
+        self.bar.hide()
+        self.bar.triggered.connect(self._on_bar)
+
+    # ---------- 生命周期 ----------
+
+    def start(self) -> None:
+        QApplication.processEvents()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+
+    def _make_dark(self, base: QImage, alpha: int) -> QImage:
+        dark = base.copy()
+        p = QPainter(dark)
+        p.fillRect(dark.rect(), QColor(0, 0, 0, max(0, min(255, alpha))))
+        p.end()
+        return dark
+
+    # ---------- 绘制 ----------
+
+    def paintEvent(self, e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        full = QRectF(0, 0, self.width(), self.height())
+
+        if self._state == "idle":
+            p.drawPixmap(full, self._dark_pm, QRectF(self._dark_pm.rect()))
+            self._draw_magnifier(p, self._cursor_pos)
+            return
+
+        sel = self._current_sel()
+        # 暗层
+        p.drawPixmap(full, self._dark_pm, QRectF(self._dark_pm.rect()))
+        if not sel.isEmpty():
+            # 选区还原成原图
+            src = QRectF(sel.x() * self._dpr, sel.y() * self._dpr,
+                         sel.width() * self._dpr, sel.height() * self._dpr)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            p.drawPixmap(QRectF(sel), self._base_pm, src)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        # 标注（窗口坐标系本身就是逻辑坐标，不能再乘 dpr）
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        render_shapes(p, self._shapes, self._base)
+        if self._current is not None:
+            try:
+                self._current.paint(p, self._base)
+            except Exception:
+                pass
+        p.restore()
+
+        if not sel.isEmpty():
+            self._draw_selection_frame(p, sel)
+            self._draw_size_hint(p, sel)
+            if self._state == "selecting":
+                self._draw_magnifier(p, self._cursor_pos)
+
+    def _draw_selection_frame(self, p: QPainter, sel: QRect) -> None:
+        pen = QPen(QColor(ACCENT), 1)
+        pen.setStyle(Qt.PenStyle.SolidLine)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(sel).adjusted(-0.5, -0.5, 0.5, 0.5))
+        if self._state != "ready":
+            return
+        # 八个调整手柄
+        p.setPen(QPen(QColor("#ffffff"), 1))
+        p.setBrush(QColor(ACCENT))
+        for pt in self._handle_points(sel):
+            p.drawRect(QRectF(pt.x() - HANDLE_SIZE / 2, pt.y() - HANDLE_SIZE / 2,
+                              HANDLE_SIZE, HANDLE_SIZE))
+
+    def _handle_points(self, sel: QRect) -> list[QPoint]:
+        x1, y1, x2, y2 = sel.left(), sel.top(), sel.right(), sel.bottom()
+        cx, cy = sel.center().x(), sel.center().y()
+        return [
+            QPoint(x1, y1), QPoint(cx, y1), QPoint(x2, y1),
+            QPoint(x1, cy), QPoint(x2, cy),
+            QPoint(x1, y2), QPoint(cx, y2), QPoint(x2, y2),
+        ]
+
+    def _draw_size_hint(self, p: QPainter, sel: QRect) -> None:
+        text = f"{sel.width()} × {sel.height()}"
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(13)
+        p.setFont(f)
+        fm = QFontMetrics(f)
+        w = fm.horizontalAdvance(text) + 18
+        h = fm.height() + 8
+        x = sel.left()
+        y = sel.top() - h - 6
+        if y < 2:
+            y = sel.top() + 8
+        if x + w > self.width():
+            x = self.width() - w - 2
+        x = max(2, x)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 190))
+        p.drawRoundedRect(QRectF(x, y, w, h), 4, 4)
+        p.setPen(QColor("#f5f5f5"))
+        p.drawText(QRectF(x, y, w, h), int(Qt.AlignmentFlag.AlignCenter), text)
+
+    def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
+        if pos.x() < 0 or pos.y() < 0:
+            return
+        size = 132
+        zoom = 8.0
+        span = size / zoom  # 逻辑像素跨度
+
+        gap = 22
+        x = pos.x() + gap
+        y = pos.y() + gap
+        if x + size > self.width():
+            x = pos.x() - gap - size
+        if y + size + 40 > self.height():
+            y = pos.y() - gap - size - 40
+        x = max(4, min(x, self.width() - size - 4))
+        y = max(4, min(y, self.height() - size - 40 - 4))
+
+        src = QRectF(
+            (pos.x() - span / 2) * self._dpr,
+            (pos.y() - span / 2) * self._dpr,
+            span * self._dpr, span * self._dpr,
+        )
+        dst = QRectF(x, y, size, size)
+
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(20, 20, 20))
+        p.drawRoundedRect(QRectF(x - 3, y - 3, size + 6, size + 46), 5, 5)
+
+        # 像素块状放大
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        p.drawPixmap(dst, self._base_pm, src)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        p.setPen(QPen(QColor(ACCENT), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        cell = size / span
+        p.drawRect(QRectF(x + (size / 2) - cell / 2, y + (size / 2) - cell / 2, cell, cell))
+
+        p.setPen(QPen(QColor("#8a8a8a"), 1))
+        p.drawRect(dst)
+
+        # 坐标与颜色
+        col = QColor(self._base.pixel(
+            max(0, min(self._base.width() - 1, int(pos.x() * self._dpr))),
+            max(0, min(self._base.height() - 1, int(pos.y() * self._dpr))),
+        ))
+        f = QFont("Consolas")
+        f.setPixelSize(11)
+        p.setFont(f)
+        p.setPen(QColor("#dedede"))
+        line1 = f"{pos.x()},{pos.y()}"
+        line2 = f"#{col.red():02X}{col.green():02X}{col.blue():02X}"
+        p.drawText(QRectF(x, y + size + 4, size, 18),
+                   int(Qt.AlignmentFlag.AlignCenter), line1)
+        p.drawText(QRectF(x, y + size + 20, size, 18),
+                   int(Qt.AlignmentFlag.AlignCenter), line2)
+        p.restore()
+
+    # ---------- 选区计算 ----------
+
+    def _current_sel(self) -> QRect:
+        if self._state == "selecting":
+            return QRect(self._start, self._cur).normalized()
+        return self._sel
+
+    def _clamp(self, pt: QPoint) -> QPoint:
+        return QPoint(
+            max(0, min(self.width(), pt.x())),
+            max(0, min(self.height(), pt.y())),
+        )
+
+    def _hit_handle(self, pos: QPoint) -> str | None:
+        sel = self._sel
+        if sel.isEmpty():
+            return None
+        tol = 8
+        x1, y1, x2, y2 = sel.left(), sel.top(), sel.right(), sel.bottom()
+        cx, cy = sel.center().x(), sel.center().y()
+        tests = {
+            "tl": QPoint(x1, y1), "tm": QPoint(cx, y1), "tr": QPoint(x2, y1),
+            "ml": QPoint(x1, cy), "mr": QPoint(x2, cy),
+            "bl": QPoint(x1, y2), "bm": QPoint(cx, y2), "br": QPoint(x2, y2),
+        }
+        for mode, pt in tests.items():
+            if abs(pos.x() - pt.x()) <= tol and abs(pos.y() - pt.y()) <= tol:
+                return mode
+        return None
+
+    # ---------- 鼠标 ----------
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.RightButton:
+            self._cancel()
+            return
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = self._clamp(e.position().toPoint())
+        self._cursor_pos = pos
+        if os.environ.get("SNIPLITE_DEBUG"):
+            import sys as _sys
+            print(f"[dbg] press local={pos.toTuple()} global={e.globalPosition().toPoint().toTuple()} "
+                  f"win_geo={self.geometry().getRect()} dpr={self._dpr} "
+                  f"wh={self.windowHandle().devicePixelRatio()}", file=_sys.stderr, flush=True)
+
+        if self._state == "idle":
+            self._begin_selection(pos)
+        elif self._state == "selecting":
+            self._cur = pos
+            self.update()
+        elif self._state == "ready":
+            handle = self._hit_handle(pos)
+            if handle:
+                self._resize_mode = handle
+                self._drag_origin = pos
+                self._sel_origin = QRect(self._sel)
+                return
+            if self._sel.contains(pos):
+                if self._tool:
+                    self._begin_shape(pos)
+                else:
+                    self._resize_mode = "move"
+                    self._drag_origin = pos
+                    self._sel_origin = QRect(self._sel)
+            else:
+                self._begin_selection(pos)
+                self._shapes.clear()
+                self._redo.clear()
+                self._number_counter = 0
+                self.bar.hide()
+        self.update()
+
+    def _begin_selection(self, pos: QPoint) -> None:
+        self._state = "selecting"
+        self._start = pos
+        self._cur = pos
+        self._sel = QRect()
+        self._shapes.clear()
+        self._redo.clear()
+        self._current = None
+        self._number_counter = 0
+        self.bar.hide()
+
+    def mouseMoveEvent(self, e) -> None:
+        pos = self._clamp(e.position().toPoint())
+        self._cursor_pos = pos
+
+        if self._state == "selecting":
+            self._cur = pos
+            self.update()
+            return
+
+        if self._state == "ready":
+            if self._resize_mode == "move":
+                delta = pos - self._drag_origin
+                self._sel = self._sel_origin.translated(delta)
+                self._constrain_sel_in_window()
+                self._position_bar()
+                self.update()
+                return
+            if self._resize_mode:
+                self._apply_resize(pos)
+                self._position_bar()
+                self.update()
+                return
+
+            if self._current is not None:
+                if isinstance(self._current, PenShape):
+                    self._current.add(pos)
+                elif isinstance(self._current, (MosaicShape,)):
+                    self._current.p2 = pos
+                elif isinstance(self._current, (TextShape, NumberShape)):
+                    pass
+                elif hasattr(self._current, "p2"):
+                    self._current.p2 = pos
+                self.update()
+                return
+
+            # 更新光标形状
+            self._update_cursor(pos)
+
+        self.update()
+
+    def _apply_resize(self, pos: QPoint) -> None:
+        r = QRect(self._sel_origin)
+        mode = self._resize_mode
+        left, top, right, bottom = r.left(), r.top(), r.right(), r.bottom()
+        if "l" in mode:
+            left = pos.x()
+        if "r" in mode:
+            right = pos.x()
+        if "t" in mode:
+            top = pos.y()
+        if "b" in mode:
+            bottom = pos.y()
+        new = QRect(QPoint(min(left, right), min(top, bottom)),
+                    QPoint(max(left, right), max(top, bottom))).normalized()
+        if new.width() < 4:
+            new.setWidth(4)
+        if new.height() < 4:
+            new.setHeight(4)
+        self._sel = new.intersected(QRect(0, 0, self.width(), self.height()))
+
+    def _constrain_sel_in_window(self) -> None:
+        sel = self._sel
+        dx = dy = 0
+        if sel.left() < 0:
+            dx = -sel.left()
+        elif sel.right() > self.width() - 1:
+            dx = self.width() - 1 - sel.right()
+        if sel.top() < 0:
+            dy = -sel.top()
+        elif sel.bottom() > self.height() - 1:
+            dy = self.height() - 1 - sel.bottom()
+        if dx or dy:
+            self._sel = sel.translated(dx, dy)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = self._clamp(e.position().toPoint())
+
+        if self._state == "selecting":
+            rect = QRect(self._start, pos).normalized()
+            if os.environ.get("SNIPLITE_DEBUG"):
+                import sys as _sys
+                print(f"[dbg] release local={pos.toTuple()} start={self._start.toTuple()} "
+                      f"rect={rect.getRect()}", file=_sys.stderr, flush=True)
+            if rect.width() < 4 or rect.height() < 4:
+                self._state = "idle"
+                self._sel = QRect()
+                self.update()
+                return
+            self._sel = rect
+            self._state = "ready"
+            self._position_bar()
+            self.bar.show()
+            self.bar.raise_()
+            self.update()
+            return
+
+        if self._state == "ready":
+            if self._current is not None:
+                self._commit_shape()
+            self._resize_mode = None
+            self.update()
+
+    def _commit_shape(self) -> None:
+        s = self._current
+        self._current = None
+        if s is None:
+            return
+        # 过滤掉没有实际内容的图形
+        if isinstance(s, PenShape) and len(s.points) < 2:
+            return
+        if hasattr(s, "rect") and callable(getattr(s, "rect")):
+            r = s.rect()
+            if r.width() < 3 and r.height() < 3:
+                return
+        self._shapes.append(s)
+        self._redo.clear()
+        self.update()
+
+    def _begin_shape(self, pos: QPoint) -> None:
+        color = self.bar.color()
+        width = int(self._cfg["stroke_width"])
+        tool = self._tool
+        if tool == "text":
+            self._open_text_editor(pos)
+            return
+        if tool == "number":
+            self._number_counter += 1
+            self._shapes.append(
+                NumberShape(pos, self._number_counter, color, int(self._cfg["font_size"]) + 8)
+            )
+            self._redo.clear()
+            self.update()
+            return
+        if tool == "mosaic":
+            self._current = MosaicShape(pos, pos, int(self._cfg["mosaic_block"]))
+            return
+        if tool in ("pen", "highlight"):
+            w = width + (6 if tool == "highlight" else 1)
+            self._current = TOOL_CLASS[tool](pos, color, w)
+            return
+        cls = TOOL_CLASS.get(tool)
+        if cls:
+            self._current = cls(pos, pos, color, width)
+        self.update()
+
+    def _update_cursor(self, pos: QPoint) -> None:
+        if self._tool:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        handle = self._hit_handle(pos)
+        cursors = {
+            "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
+            "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
+            "tm": Qt.CursorShape.SizeVerCursor, "bm": Qt.CursorShape.SizeVerCursor,
+            "ml": Qt.CursorShape.SizeHorCursor, "mr": Qt.CursorShape.SizeHorCursor,
+        }
+        if handle in cursors:
+            self.setCursor(cursors[handle])
+        elif self._sel.contains(pos):
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def mouseDoubleClickEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self._state == "ready":
+            pos = self._clamp(e.position().toPoint())
+            if self._sel.contains(pos) and not self._tool:
+                self._finish("copy")
+
+    # ---------- 文字编辑 ----------
+
+    def _open_text_editor(self, pos: QPoint) -> None:
+        self._close_editor()
+        self._editor_pos = pos
+        ed = QLineEdit(self)
+        ed.setPlaceholderText("输入文字，回车确认")
+        fs = int(self._cfg["font_size"])
+        ed.setStyleSheet(
+            "QLineEdit {"
+            " background: rgba(26,26,26,215);"
+            f" color: {self.bar.color()};"
+            " border: 1px solid #e8443a;"
+            f" font-family: 'Microsoft YaHei UI'; font-size: {fs}px;"
+            " padding: 1px 3px; }"
+        )
+        ed.setFixedHeight(max(24, fs + 14))
+        ed.setFixedWidth(min(300, max(160, self.width() - pos.x() - 8)))
+        ed.move(max(0, min(pos.x(), self.width() - ed.width())),
+                max(0, min(pos.y() - 2, self.height() - ed.height())))
+        ed.show()
+        ed.setFocus(Qt.FocusReason.OtherFocusReason)
+        ed.returnPressed.connect(self._commit_text)
+        ed.installEventFilter(self)
+        self._editor = ed
+
+    def _commit_text(self) -> None:
+        if not self._editor:
+            return
+        text = self._editor.text().strip()
+        if text:
+            self._shapes.append(
+                TextShape(self._editor_pos, text, self.bar.color(),
+                          int(self._cfg["font_size"]))
+            )
+            self._redo.clear()
+        self._close_editor()
+        self.update()
+
+    def _close_editor(self) -> None:
+        if self._editor is not None:
+            ed = self._editor
+            self._editor = None
+            ed.hide()
+            ed.deleteLater()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._editor and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self._close_editor()
+                self.update()
+                return True
+        return super().eventFilter(obj, event)
+
+    # ---------- 键盘 ----------
+
+    def keyPressEvent(self, e: QKeyEvent) -> None:
+        key = e.key()
+        mods = e.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        if key == Qt.Key.Key_Escape:
+            if self._current is not None:
+                self._current = None
+                self.update()
+                return
+            if self._tool:
+                self._set_tool(None)
+                return
+            self._cancel()
+            return
+
+        # 字母键快速切换标注工具（无修饰键时）
+        if not (ctrl or bool(mods & Qt.KeyboardModifier.AltModifier)) \
+                and self._state == "ready" and self._editor is None:
+            from PySide6.QtCore import Qt as _Qt
+            letter = ""
+            if 0x41 <= key <= 0x5A:
+                letter = chr(key)
+            mapped = TOOL_KEYS.get(letter)
+            if mapped:
+                self._set_tool(None if self._tool == mapped else mapped)
+                return
+        if ctrl and key == Qt.Key.Key_Z:
+            if shift:
+                self._redo_last()
+            else:
+                self._undo_last()
+            return
+        if ctrl and key == Qt.Key.Key_Y:
+            self._redo_last()
+            return
+        if ctrl and key == Qt.Key.Key_A:
+            self._sel = QRect(1, 1, self.width() - 2, self.height() - 2)
+            self._state = "ready"
+            self._position_bar()
+            self.bar.show()
+            self.update()
+            return
+        if ctrl and key == Qt.Key.Key_C:
+            self._finish("copy")
+            return
+        if ctrl and key == Qt.Key.Key_O:
+            self._finish("ocr")
+            return
+        if ctrl and key == Qt.Key.Key_S:
+            self._finish("save")
+            return
+        if ctrl and key == Qt.Key.Key_T:
+            self._finish("pin")
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._finish("copy")
+            return
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            if self._state == "ready":
+                step = 10 if shift else 1
+                dx = -step if key == Qt.Key.Key_Left else step if key == Qt.Key.Key_Right else 0
+                dy = -step if key == Qt.Key.Key_Up else step if key == Qt.Key.Key_Down else 0
+                self._sel = self._sel.translated(dx, dy)
+                self._constrain_sel_in_window()
+                self._position_bar()
+                self.update()
+            return
+        super().keyPressEvent(e)
+
+    def _undo_last(self) -> None:
+        if self._shapes:
+            self._redo.append(self._shapes.pop())
+            self.update()
+
+    def _redo_last(self) -> None:
+        if self._redo:
+            self._shapes.append(self._redo.pop())
+            self.update()
+
+    # ---------- 工具条 ----------
+
+    def _on_bar(self, name: str) -> None:
+        if name == "undo":
+            self._undo_last()
+        elif name == "redo":
+            self._redo_last()
+        elif name == "color_changed":
+            self.update()
+        elif name in ("close", "save", "pin", "copy", "ocr"):
+            if name == "close":
+                self._cancel()
+            else:
+                self._finish(name)
+        elif name in dict(TOOL_DEFS):
+            self._set_tool(None if self._tool == name else name)
+
+    def _set_tool(self, tool: str | None) -> None:
+        self._tool = tool
+        self.bar.set_tool(tool)
+        self._update_cursor(self._cursor_pos)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _position_bar(self) -> None:
+        bar = self.bar
+        bar.adjustSize()
+        w, h = bar.width(), bar.height()
+        sel = self._sel
+        x = sel.right() - w + 1
+        if x + w > self.width() - 4:
+            x = self.width() - w - 4
+        x = max(4, x)
+        y = sel.bottom() + 6
+        if y + h > self.height() - 4:
+            y = sel.top() - h - 6
+        y = max(4, min(y, self.height() - h - 4))
+        bar.move(x, y)
+
+    # ---------- 结果 ----------
+
+    def result_image(self) -> QImage:
+        sel = self._sel.intersected(QRect(0, 0, self.width(), self.height()))
+        if sel.isEmpty():
+            return QImage()
+        dpr = self._dpr
+        src = QRect(
+            int(round(sel.x() * dpr)), int(round(sel.y() * dpr)),
+            max(1, int(round(sel.width() * dpr))), max(1, int(round(sel.height() * dpr))),
+        ).intersected(QRect(0, 0, self._base.width(), self._base.height()))
+        img = self._base.copy(src)
+        img.setDevicePixelRatio(1.0)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.scale(dpr, dpr)
+        p.translate(-sel.x(), -sel.y())
+        p.setClipRect(QRectF(sel))
+        render_shapes(p, self._shapes, self._base)
+        p.end()
+        return img
+
+    def _finish(self, action: str) -> None:
+        self._close_editor()
+        img = self.result_image()
+        if img.isNull():
+            self._cancel()
+            return
+        self._last_global = QRect(self._sel.topLeft() + self._rect.topLeft(),
+                                  self._sel.size())
+        if action == "save":
+            self.hide()
+            path = self._ask_save_path()
+            if path:
+                ok = img.save(path)
+                if ok:
+                    if self._cfg["auto_copy"]:
+                        QApplication.clipboard().setImage(img)
+                    self.finished.emit(img, "saved")
+                    self.close()
+                    return
+            # 取消保存 → 回到截图状态
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.setFocus()
+            return
+        self.finished.emit(img, action)
+        self.close()
+
+    def _ask_save_path(self) -> str:
+        folder = ensure_save_dir(self._cfg)
+        name = datetime.now().strftime("SnipLite_%Y%m%d_%H%M%S.png")
+        path, _ = QFileDialog.getSaveFileName(
+            None, "保存截图", os.path.join(str(folder), name),
+            "PNG 图片 (*.png);;JPEG 图片 (*.jpg);;BMP 图片 (*.bmp)",
+        )
+        return path
+
+    def _cancel(self) -> None:
+        self.finished.emit(None, "cancel")
+        self.close()
+
+    def last_global_rect(self) -> QRect:
+        """选区在虚拟桌面上的全局矩形（用于原地贴图）。"""
+        return QRect(self._last_global)
+
+    def closeEvent(self, e) -> None:
+        self._close_editor()
+        super().closeEvent(e)
