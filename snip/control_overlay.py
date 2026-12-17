@@ -76,6 +76,7 @@ class ControlOverlay(QWidget):
         self._hooks: GlobalHooks | None = None
         self._panel: ControlInfoPanel | None = None
         self._panel_ts = 0.0
+        self._frozen = False
         self._hint = ""
         self._hint_ts = 0.0
         self._query_ts = 0.0
@@ -138,6 +139,9 @@ class ControlOverlay(QWidget):
     def _on_move(self, x: int, y: int) -> None:
         if self._done:
             return
+        if self._frozen:
+            # 详情面板打开后把高亮控件固定住，鼠标怎么动都不再换
+            return
         lx = int(round(x / self._dpr)) - self._rect.x()
         ly = int(round(y / self._dpr)) - self._rect.y()
         self._cursor = QPoint(lx, ly)
@@ -159,7 +163,7 @@ class ControlOverlay(QWidget):
         self.update()
 
     def _on_wheel(self, delta: int) -> None:
-        if self._done or not self._chain:
+        if self._done or not self._chain or self._frozen:
             return
         if delta > 0:
             self._idx = min(len(self._chain) - 1, self._idx + 1)
@@ -168,10 +172,24 @@ class ControlOverlay(QWidget):
         self._refresh()
         self.update()
 
+    def _in_panel(self, x: int, y: int) -> bool:
+        """物理屏幕坐标是否落在详情面板上。"""
+        panel = self._panel
+        if panel is None:
+            return False
+        g = panel.frameGeometry()
+        dpr = self._dpr or 1.0
+        r = QRect(int(round(g.x() * dpr)), int(round(g.y() * dpr)),
+                  int(round(g.width() * dpr)), int(round(g.height() * dpr)))
+        return r.contains(int(x), int(y))
+
     def _on_left(self, x: int, y: int) -> None:
         if self._done:
             return
         if self._panel is not None:
+            # 点在面板上就交给面板自己处理（按钮、拖标题），别把面板关掉
+            if self._in_panel(x, y):
+                return
             self._close_panel()
             return
         self._pick()
@@ -180,6 +198,8 @@ class ControlOverlay(QWidget):
         if self._done:
             return
         if self._panel is not None:
+            if self._in_panel(x, y):
+                return
             self._close_panel()
             return
         # 右键可能在极短时间内到达两次，按钮抬起前后各一次，做点防抖
@@ -314,6 +334,7 @@ class ControlOverlay(QWidget):
                                  region_img=self._region_image())
         panel.closed.connect(self._on_info_closed)
         self._panel = panel
+        self._frozen = True
         gp = QPoint(int(round(phys_x / self._dpr)), int(round(phys_y / self._dpr)))
         panel.show_near(gp, gp)
 
@@ -330,12 +351,14 @@ class ControlOverlay(QWidget):
         except Exception:
             pass
         self._panel_ts = time.monotonic()
+        self._frozen = False
         if self._hooks is not None:
             self._hooks.eat_clicks = True
 
     def _on_info_closed(self) -> None:
         self._panel = None
         self._panel_ts = time.monotonic()
+        self._frozen = False
         if self._hooks is not None:
             self._hooks.eat_clicks = True
 

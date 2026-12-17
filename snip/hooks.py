@@ -135,7 +135,9 @@ class GlobalHooks(QThread):
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
                         self.wheel.emit(int(delta))
-                        return 1
+                        # 详情面板打开时（eat_clicks=False）放行，否则面板里的文本滚不动
+                        if self.eat_clicks:
+                            return 1
             except Exception:
                 pass
             return user32.CallNextHookEx(None, n_code, w_param, l_param)
