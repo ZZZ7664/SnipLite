@@ -286,10 +286,10 @@ class CaptureOverlay(QWidget):
         self._hint_rect = QRect()
         self._hint_hidden = False
 
-        # 取色器：RGB/HEX 显示格式、复制后的短暂提示
+        # 取色器：RGB/HEX 显示格式、选区状态下切换格式的顶部浮层
         self._color_format = "rgb"
-        self._color_toast = ""
-        self._color_toast_seq = 0
+        self._color_osd = ""
+        self._color_osd_seq = 0
 
         # 控件模式（Tab 切换）：高亮与查询交给 control_overlay.ControlOverlay
         self._ctrl_mode = False
@@ -452,6 +452,7 @@ class CaptureOverlay(QWidget):
             p.drawPixmap(full, self._dark_pm, QRectF(self._dark_pm.rect()))
             self._draw_magnifier(p, self._cursor_pos)
             self._draw_help(p)
+            self._draw_color_osd(p)
             return
 
         sel = self._current_sel()
@@ -482,12 +483,15 @@ class CaptureOverlay(QWidget):
             if self._state == "selecting":
                 self._draw_magnifier(p, self._cursor_pos)
         self._draw_help(p)
+        self._draw_color_osd(p)
 
     def _help_rows(self) -> list[tuple[str, str]]:
         """左下角提示的内容：键位 + 说明，按当前状态裁剪。"""
         rows = [("拖动", "选择截图区域"), ("Tab", "控件识别")]
+        if self._state in ("idle", "selecting", "ready"):
+            rows += [("C", "复制鼠标处颜色并退出")]
         if self._state in ("idle", "selecting"):
-            rows += [("C", "复制鼠标处颜色"), ("Shift", "切换 RGB/HEX")]
+            rows += [("Shift", "切换 RGB/HEX")]
         if self._state in ("ready", "selecting"):
             rows += [
                 ("Ctrl+A", "整屏作为选区"),
@@ -601,24 +605,56 @@ class CaptureOverlay(QWidget):
             return f"#{col.red():02X}{col.green():02X}{col.blue():02X}"
         return f"{col.red()}, {col.green()}, {col.blue()}"
 
-    def _copy_picked_color(self) -> None:
-        """C：把当前鼠标处颜色按当前格式复制到剪贴板。"""
+    def _copy_picked_color(self) -> bool:
+        """C：把当前鼠标处颜色按当前格式复制到剪贴板。成功返回 True。"""
         pos = self._cursor_pos
         if pos.x() < 0 or pos.y() < 0:
-            return
-        text = self._format_color(self._pixel_at(pos))
-        QApplication.clipboard().setText(text)
-        self._color_toast = f"已复制 {text}"
-        self._color_toast_seq += 1
-        seq = self._color_toast_seq
-        self.update()
-        QTimer.singleShot(1400, lambda: self._clear_color_toast(seq))
+            return False
+        QApplication.clipboard().setText(self._format_color(self._pixel_at(pos)))
+        return True
 
-    def _clear_color_toast(self, seq: int) -> None:
-        # 连续复制时，只有最后一次的定时器能清掉提示
-        if seq == self._color_toast_seq and self._color_toast:
-            self._color_toast = ""
+    def _toggle_color_format(self) -> None:
+        """Shift：RGB/HEX 切换。选区已完成时放大镜隐藏，用顶部浮层反馈。"""
+        self._color_format = "hex" if self._color_format == "rgb" else "rgb"
+        if self._state == "ready":
+            self._show_color_osd()
+        else:
             self.update()
+
+    def _show_color_osd(self) -> None:
+        text = f"颜色格式：{self._color_format.upper()}"
+        pos = self._cursor_pos
+        if pos.x() >= 0 and pos.y() >= 0:
+            text += f"    {self._format_color(self._pixel_at(pos))}"
+        self._color_osd = text
+        self._color_osd_seq += 1
+        seq = self._color_osd_seq
+        self.update()
+        QTimer.singleShot(1200, lambda: self._clear_color_osd(seq))
+
+    def _clear_color_osd(self, seq: int) -> None:
+        # 连续切换时，只有最后一次的定时器能清掉浮层
+        if seq == self._color_osd_seq and self._color_osd:
+            self._color_osd = ""
+            self.update()
+
+    def _draw_color_osd(self, p: QPainter) -> None:
+        """选区状态下顶部居中的格式提示（放大镜在该状态不显示）。"""
+        if not self._color_osd:
+            return
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(12)
+        p.setFont(f)
+        tw = QFontMetrics(f).horizontalAdvance(self._color_osd)
+        w, h = tw + 30, 30
+        x = (self.width() - w) / 2
+        y = 14
+        p.setPen(QPen(QColor(ACCENT), 1))
+        p.setBrush(QColor(24, 24, 26, 235))
+        p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
+        p.setPen(QColor("#f2f2f2"))
+        p.drawText(QRectF(x, y, w, h),
+                   int(Qt.AlignmentFlag.AlignCenter), self._color_osd)
 
     def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
         if pos.x() < 0 or pos.y() < 0:
@@ -713,21 +749,6 @@ class CaptureOverlay(QWidget):
         p.drawText(QRectF(x, hy + h_hint + 2, panel_w, h_hint),
                    int(Qt.AlignmentFlag.AlignCenter), "按 Shift 切换 RGB/HEX")
 
-        # 复制成功的浮动提示（面板上方或下方）
-        if self._color_toast:
-            tf = QFont("Microsoft YaHei UI")
-            tf.setPixelSize(11)
-            p.setFont(tf)
-            tw = QFontMetrics(tf).horizontalAdvance(self._color_toast)
-            pill_w, pill_h = tw + 22, 26
-            tx = x + (panel_w - pill_w) / 2
-            ty = y - pill_h - 8 if y > pill_h + 12 else y + panel_h + 8
-            p.setPen(QPen(QColor(ACCENT), 1))
-            p.setBrush(QColor(30, 30, 32, 245))
-            p.drawRoundedRect(QRectF(tx, ty, pill_w, pill_h), 5, 5)
-            p.setPen(QColor("#f2f2f2"))
-            p.drawText(QRectF(tx, ty, pill_w, pill_h),
-                       int(Qt.AlignmentFlag.AlignCenter), self._color_toast)
         p.restore()
 
     # ---------- 选区计算 ----------
@@ -1104,20 +1125,26 @@ class CaptureOverlay(QWidget):
                 self.toggle_control_mode()
             return
 
-        # 取色器：Shift 切换 RGB/HEX（只在取色阶段响应，避免和方向键步进、Shift+Z 冲突）
+        # 文本输入、控件识别、正在拖动画笔时不拦截取色快捷键
+        color_keys_free = (
+            self._editor is None
+            and not self._ctrl_mode
+            and self._current is None
+        )
+
+        # 取色器：Shift 切换 RGB/HEX（裸 Shift 才响应，不影响方向键步进、Shift+Z）
         if (key == Qt.Key.Key_Shift and not ctrl
                 and not bool(mods & Qt.KeyboardModifier.AltModifier)
-                and not e.isAutoRepeat()
-                and self._state in ("idle", "selecting")):
-            self._color_format = "hex" if self._color_format == "rgb" else "rgb"
-            self.update()
+                and not e.isAutoRepeat() and color_keys_free):
+            self._toggle_color_format()
             return
 
-        # 取色器：C 复制鼠标处颜色（Ctrl+C 仍是复制选区截图，不冲突）
+        # 取色器：C 复制鼠标处颜色并退出截图（Ctrl+C 仍是复制选区截图）
         if (key == Qt.Key.Key_C and not ctrl
                 and not bool(mods & Qt.KeyboardModifier.AltModifier)
-                and self._state in ("idle", "selecting")):
-            self._copy_picked_color()
+                and color_keys_free):
+            if self._copy_picked_color():
+                self._cancel()
             return
 
         if key == Qt.Key.Key_Escape:
