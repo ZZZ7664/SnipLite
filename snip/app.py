@@ -6,8 +6,16 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QAction, QGuiApplication, QImage, QKeySequence
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QGuiApplication,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,8 +38,6 @@ from PySide6.QtWidgets import (
 from .config import APP_TITLE, APP_NAME, VERSION, Config, ensure_save_dir
 from .icons import app_icon
 from . import ocr as ocr_mod
-from . import uia
-from .control_picker import ControlPicker
 from .ocr_panel import OcrPanel
 from .ocr import OcrWorker
 from .overlay import CaptureOverlay, grab_virtual_desktop
@@ -40,7 +46,6 @@ from .winutil import EscapeWatcher, HotkeyThread
 
 HOTKEY_CAPTURE = 1
 HOTKEY_PIN = 2
-HOTKEY_CONTROL = 3
 
 MENU_STYLE = (
     "QMenu { background:#2b2b2b; color:#e8e8e8; border:1px solid #4d4d4d; padding:4px; }"
@@ -52,10 +57,29 @@ MENU_STYLE = (
 DIALOG_STYLE = """
 QDialog { background:#232323; }
 QLabel { color:#dcdcdc; font-size:13px; }
-QLineEdit, QSpinBox, QKeySequenceEdit {
+QLineEdit, QKeySequenceEdit {
     background:#2f2f2f; color:#f0f0f0; border:1px solid #4a4a4a;
     border-radius:5px; padding:4px 6px; min-height:22px;
 }
+/* 数字框右侧留出按钮宽度，否则输入区会盖住一半按钮，点不中 */
+QSpinBox {
+    background:#2f2f2f; color:#f0f0f0; border:1px solid #4a4a4a;
+    border-radius:5px; padding:4px 28px 4px 6px; min-height:22px;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border; width:22px; background:#45454e;
+    border-left:1px solid #4a4a4a;
+}
+QSpinBox::up-button {
+    subcontrol-position: top right; margin:1px 1px 0 0; border-top-right-radius:4px;
+    border-bottom:1px solid #4a4a4a;
+}
+QSpinBox::down-button {
+    subcontrol-position: bottom right; margin:0 1px 1px 0;
+    border-bottom-right-radius:4px; border-top:1px solid #4a4a4a;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background:#64646f; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background:#e8443a; }
 QLineEdit:focus, QSpinBox:focus, QKeySequenceEdit:focus { border-color:#e8443a; }
 QCheckBox { color:#dcdcdc; font-size:13px; }
 QPushButton {
@@ -67,11 +91,54 @@ QPushButton:default { background:#e8443a; border-color:#e8443a; }
 """
 
 
+def _draw_triangle(path: str, up: bool) -> None:
+    """画一个白色小三角存成 PNG（QSS 的 spinbox 箭头只能引用图片）。"""
+    img = QImage(24, 24, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#e6e6ea"))
+    if up:
+        pts = [QPointF(5.0, 14.5), QPointF(19.0, 14.5), QPointF(12.0, 6.5)]
+    else:
+        pts = [QPointF(5.0, 9.5), QPointF(19.0, 9.5), QPointF(12.0, 17.5)]
+    p.drawPolygon(QPolygonF(pts))
+    p.end()
+    img.save(path)
+
+
+def _spin_arrows() -> tuple[str, str]:
+    """生成数字框的上下箭头图标，返回可写进 QSS 的路径；失败返回空串。"""
+    base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "SnipLite" / "ui"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        up = base / "arrow_up.png"
+        down = base / "arrow_down.png"
+        if not up.exists() or not down.exists():
+            _draw_triangle(str(up), True)
+            _draw_triangle(str(down), False)
+        return up.as_posix(), down.as_posix()
+    except Exception:
+        return "", ""
+
+
+def dialog_style() -> str:
+    """设置对话框样式。箭头图标是运行时生成的，所以要拼进 QSS。"""
+    up, down = _spin_arrows()
+    if not up or not down:
+        return DIALOG_STYLE
+    return DIALOG_STYLE + (
+        f'QSpinBox::up-arrow {{ image:url("{up}"); width:11px; height:11px; }}'
+        f'QSpinBox::down-arrow {{ image:url("{down}"); width:11px; height:11px; }}'
+    )
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("SnipLite 设置")
-        self.setStyleSheet(DIALOG_STYLE)
+        self.setStyleSheet(dialog_style())
         self.setMinimumWidth(430)
         self.cfg = cfg
 
@@ -84,10 +151,6 @@ class SettingsDialog(QDialog):
         self.ed_capture.setClearButtonEnabled(True)
         self.ed_pin = QKeySequenceEdit(QKeySequence(cfg["hotkey_pin"]))
         self.ed_pin.setClearButtonEnabled(True)
-        self.ed_control = QKeySequenceEdit(
-            QKeySequence(str(cfg.get("hotkey_control", "Alt+X")))
-        )
-        self.ed_control.setClearButtonEnabled(True)
 
         self.ed_dir = QLineEdit(str(cfg["save_dir"]))
         btn_browse = QPushButton("浏览")
@@ -131,7 +194,6 @@ class SettingsDialog(QDialog):
 
         form.addRow("截图热键", self.ed_capture)
         form.addRow("贴图热键", self.ed_pin)
-        form.addRow("控件拾取热键", self.ed_control)
         form.addRow("保存目录", w_dir)
         form.addRow("马赛克颗粒", self.sp_block)
         form.addRow("描边宽度", self.sp_width)
@@ -170,7 +232,6 @@ class SettingsDialog(QDialog):
         return {
             "hotkey_capture": self.ed_capture.keySequence().toString() or "F1",
             "hotkey_pin": self.ed_pin.keySequence().toString() or "F3",
-            "hotkey_control": self.ed_control.keySequence().toString() or "Alt+X",
             "save_dir": self.ed_dir.text().strip(),
             "mosaic_block": self.sp_block.value(),
             "stroke_width": self.sp_width.value(),
@@ -196,18 +257,43 @@ class SnipLiteApp(QObject):
         self._hk: HotkeyThread | None = None
         self._esc: EscapeWatcher | None = None
 
-        # OCR / 控件拾取
+        # OCR
         self._ocr = OcrWorker(self)
         self._ocr.finished.connect(self._on_ocr_finished)
         self._ocr.failed.connect(self._on_ocr_failed)
         self._ocr_title = "识别结果"
         self._ocr_panel: OcrPanel | None = None
-        self._picker: ControlPicker | None = None
 
         self._build_tray()
         self._start_hotkeys()
         if self.cfg["show_hotkey_tip"]:
             QTimer.singleShot(600, self._show_startup_tip)
+        # 控件详情面板第一次 show 要 1 秒多（QSS + 字体 + 原生窗口的首次初始化），
+        # 放到启动后空闲时预热一次，右键才不会等
+        QTimer.singleShot(3000, self._warmup_control_panel)
+
+    def _warmup_control_panel(self) -> None:
+        """静默预热：UIA 首次查询 + 详情面板首次显示。"""
+        try:
+            from . import uia as _uia
+
+            _uia.available()
+            _uia.control_at(0, 0)
+        except Exception:
+            pass
+        try:
+            from .control_info import ControlInfoPanel
+            from . import uia as _uia
+
+            info = _uia.ControlInfo(control_type="WarmupControl")
+            panel = ControlInfoPanel(None, info)
+            panel.setWindowOpacity(0.0)
+            panel.move(-20000, -20000)
+            panel.show()
+            QTimer.singleShot(400, panel.close)
+            QTimer.singleShot(800, panel.deleteLater)
+        except Exception:
+            pass
 
     # ---------- 托盘 ----------
 
@@ -229,8 +315,6 @@ class SnipLiteApp(QObject):
         act_pin = add("贴图到屏幕", self.pin_from_clipboard)
         act_pin.setShortcut(QKeySequence(self.cfg["hotkey_pin"]))
         menu.addSeparator()
-        act_ctl = add("控件拾取（截控件／取文字）", self.start_control_pick)
-        act_ctl.setShortcut(QKeySequence(str(self.cfg.get("hotkey_control", "Alt+X"))))
         add("识别剪贴板图片文字", self.ocr_from_clipboard)
         menu.addSeparator()
         add("打开保存目录", self.open_save_dir)
@@ -247,9 +331,8 @@ class SnipLiteApp(QObject):
     def _show_startup_tip(self) -> None:
         self.tray.showMessage(
             APP_NAME,
-            f"已在后台运行。按 {self.cfg['hotkey_capture']} 开始截图，"
-            f"{self.cfg['hotkey_pin']} 把剪贴板图片贴到屏幕，"
-            f"{self.cfg.get('hotkey_control', 'Alt+X')} 进入控件拾取。",
+            f"已在后台运行。按 {self.cfg['hotkey_capture']} 开始截图（按 Tab 可切换控件识别），"
+            f"{self.cfg['hotkey_pin']} 把剪贴板图片贴到屏幕。",
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -261,31 +344,30 @@ class SnipLiteApp(QObject):
     # ---------- 热键 ----------
 
     def _start_hotkeys(self) -> None:
-        if self._hk is not None:
-            self._hk.stop()
-            self._hk = None
+        self._stop_hotkeys()
         bindings = [
             (HOTKEY_CAPTURE, str(self.cfg["hotkey_capture"])),
             (HOTKEY_PIN, str(self.cfg["hotkey_pin"])),
-            (HOTKEY_CONTROL, str(self.cfg.get("hotkey_control", "Alt+X"))),
         ]
         self._hk = HotkeyThread(bindings)
         self._hk.triggered.connect(self._on_hotkey)
         self._hk.failed.connect(self._on_hotkey_failed)
         self._hk.start()
 
+    def _stop_hotkeys(self) -> None:
+        if self._hk is not None:
+            self._hk.stop()
+            self._hk = None
+
     def _on_hotkey(self, hid: int) -> None:
         if hid == HOTKEY_CAPTURE:
             self.capture()
         elif hid == HOTKEY_PIN:
             self.pin_from_clipboard()
-        elif hid == HOTKEY_CONTROL:
-            self.start_control_pick()
 
     def _on_hotkey_failed(self, ids: list) -> None:
         names = {HOTKEY_CAPTURE: self.cfg["hotkey_capture"],
-                 HOTKEY_PIN: self.cfg["hotkey_pin"],
-                 HOTKEY_CONTROL: self.cfg.get("hotkey_control", "Alt+X")}
+                 HOTKEY_PIN: self.cfg["hotkey_pin"]}
         lost = "、".join(str(names.get(i, i)) for i in ids)
         self.tray.showMessage(
             APP_NAME,
@@ -519,81 +601,6 @@ class SnipLiteApp(QObject):
     def _on_ocr_panel_closed(self) -> None:
         self._ocr_panel = None
 
-    # ---------- 控件拾取 ----------
-
-    def start_control_pick(self) -> None:
-        if self._picker is not None:
-            return
-        if not uia.available():
-            self.tray.showMessage(
-                APP_NAME,
-                f"控件识别不可用：{uia.last_error() or '未知原因'}",
-                QSystemTrayIcon.MessageIcon.Warning, 5000,
-            )
-            return
-        self._hide_pins_for_capture()
-        picker = ControlPicker()
-        picker.finished.connect(self._on_picker_finished)
-        self._picker = picker
-        picker.start()
-
-    def _on_picker_finished(self, action: str, payload) -> None:
-        self._restore_pins()
-        picker = self._picker
-        self._picker = None
-        if picker is not None:
-            try:
-                picker.deleteLater()
-            except RuntimeError:
-                pass
-        if action == "cancel" or payload is None:
-            return
-        try:
-            if action == "capture":
-                img, info = payload
-                QApplication.clipboard().setImage(img)
-                self.tray.showMessage(
-                    APP_NAME,
-                    f"已复制控件截图 {img.width()}×{img.height()}：{info.summary()}",
-                    QSystemTrayIcon.MessageIcon.Information, 2500,
-                )
-            elif action == "save":
-                img, info = payload
-                self._save_control_image(img, info)
-            elif action == "text":
-                text, info = payload
-                QApplication.clipboard().setText(text)
-                head = text.replace("\n", " ").strip()
-                if len(head) > 40:
-                    head = head[:40] + "…"
-                self.tray.showMessage(
-                    APP_NAME,
-                    f"已复制控件文字（{len(text)} 字符）：{head}",
-                    QSystemTrayIcon.MessageIcon.Information, 3000,
-                )
-            elif action == "ocr":
-                img, info = payload
-                self._run_ocr(img, f"控件文字 · {info.summary()}")
-        except Exception:
-            traceback.print_exc()
-
-    def _save_control_image(self, img: QImage, info) -> None:
-        folder = ensure_save_dir(self.cfg)
-        name = info.type_cn or "控件"
-        from datetime import datetime
-
-        path, _ = QFileDialog.getSaveFileName(
-            None, "保存控件截图",
-            os.path.join(str(folder), f"控件_{datetime.now():%Y%m%d_%H%M%S}.png"),
-            "PNG 图片 (*.png);;JPEG 图片 (*.jpg)",
-        )
-        if not path:
-            return
-        if img.save(path):
-            QApplication.clipboard().setImage(img)
-            self.tray.showMessage(APP_NAME, f"已保存并复制：{path}",
-                                  QSystemTrayIcon.MessageIcon.Information, 2500)
-
     # ---------- 菜单动作 ----------
 
     def open_save_dir(self) -> None:
@@ -605,50 +612,53 @@ class SnipLiteApp(QObject):
                                   QSystemTrayIcon.MessageIcon.Information, 3000)
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            for k, v in dlg.values().items():
-                self.cfg[k] = v
-            self.cfg.save()
-            ensure_save_dir(self.cfg)
+        # 改热键前先注销全局热键：否则在输入框里按旧组合键会直接触发截图/贴图
+        self._stop_hotkeys()
+        accepted = False
+        try:
+            dlg = SettingsDialog(self.cfg)
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            # 不论确定还是取消，都要把热键恢复回来
             self._start_hotkeys()
-            if self._esc is not None and not bool(self.cfg.get("escape_global", True)):
-                self._esc.stop()
-                self._esc = None
-            elif self.pins and self._esc is None:
-                self._ensure_escape_watcher(True)
-            self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
-            self.tray.showMessage(APP_NAME, "设置已保存。",
-                                  QSystemTrayIcon.MessageIcon.Information, 2000)
+        if not accepted:
+            return
+        for k, v in dlg.values().items():
+            self.cfg[k] = v
+        self.cfg.save()
+        ensure_save_dir(self.cfg)
+        self._start_hotkeys()
+        if self._esc is not None and not bool(self.cfg.get("escape_global", True)):
+            self._esc.stop()
+            self._esc = None
+        elif self.pins and self._esc is None:
+            self._ensure_escape_watcher(True)
+        self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
+        self.tray.showMessage(APP_NAME, "设置已保存。",
+                              QSystemTrayIcon.MessageIcon.Information, 2000)
 
     def show_about(self) -> None:
         from PySide6.QtWidgets import QMessageBox
 
         box = QMessageBox()
         box.setWindowTitle("关于 SnipLite")
-        box.setStyleSheet(DIALOG_STYLE)
+        box.setStyleSheet(dialog_style())
         box.setWindowIcon(app_icon())
         box.setText(f"<b>SnipLite {VERSION}</b><br>轻量截图 / 贴图 / 文字识别工具")
         box.setInformativeText(
-            "截图：{cap}　　贴图：{pin}　　控件拾取：{ctl}<br><br>"
+            "截图：{cap}　　贴图：{pin}<br><br>"
             "选区后：双击或 Ctrl+C 复制，Ctrl+S 保存，Ctrl+T 贴图，"
             "Ctrl+O 识别文字，Esc 退出。<br>"
             "标注：矩形/椭圆/箭头/画笔/荧光笔/文字/马赛克/序号，Ctrl+Z 撤销。<br>"
-            "贴图：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击或 Esc 关闭。<br>"
-            "控件拾取：左键截取控件，Ctrl+C 复制控件文字，滚轮切换层级，Esc 退出。".format(
+            "控件识别：截图界面按 Tab 切换，单击选中控件，Ctrl+C 复制控件文字，"
+            "右键查看详情，滚轮切换层级。<br>"
+            "贴图：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击或 Esc 关闭。".format(
                 cap=self.cfg["hotkey_capture"], pin=self.cfg["hotkey_pin"],
-                ctl=self.cfg.get("hotkey_control", "Alt+X"),
             )
         )
         box.exec()
 
     def quit(self) -> None:
-        if self._picker is not None:
-            try:
-                self._picker.close()
-            except Exception:
-                pass
-            self._picker = None
         if self._ocr_panel is not None:
             try:
                 self._ocr_panel.close()
@@ -667,3 +677,5 @@ class SnipLiteApp(QObject):
                 pass
         self.tray.hide()
         self.app.quit()
+
+

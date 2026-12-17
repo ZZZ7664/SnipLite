@@ -18,6 +18,7 @@ WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
 WM_MOUSEWHEEL = 0x020A
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
@@ -25,6 +26,7 @@ WM_QUIT = 0x0012
 
 VK_ESCAPE = 0x1B
 VK_RETURN = 0x0D
+VK_TAB = 0x09
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -64,6 +66,7 @@ class GlobalHooks(QThread):
         self._kb_hook = 0
         self._refs = []
         self.eat_clicks = True
+        self.eat_keys = True
         self._cross_cursor = 0
 
     # ---------- 线程 ----------
@@ -124,11 +127,17 @@ class GlobalHooks(QThread):
                         self.right_down.emit(int(ms.pt.x), int(ms.pt.y))
                         if self.eat_clicks:
                             return 1
+                    elif w_param in (WM_LBUTTONUP, WM_RBUTTONUP):
+                        # 只吞按下不吞抬起，抬起会落到底下窗口，弹出它的右键菜单
+                        if self.eat_clicks:
+                            return 1
                     elif w_param == WM_MOUSEWHEEL:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
                         self.wheel.emit(int(delta))
-                        return 1
+                        # 详情面板打开时（eat_clicks=False）放行，否则面板里的文本滚不动
+                        if self.eat_clicks:
+                            return 1
             except Exception:
                 pass
             return user32.CallNextHookEx(None, n_code, w_param, l_param)
@@ -136,10 +145,15 @@ class GlobalHooks(QThread):
         def kb_proc(n_code, w_param, l_param):
             try:
                 if n_code == HC_ACTION and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if not self.eat_keys:
+                        return user32.CallNextHookEx(None, n_code, w_param, l_param)
                     kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     vk = int(kb.vkCode)
                     ctrl = bool(user32.GetKeyState(0x11) & 0x8000)
                     if vk == VK_ESCAPE:
+                        self.key_down.emit(vk, ctrl)
+                        return 1
+                    if vk == VK_TAB:
                         self.key_down.emit(vk, ctrl)
                         return 1
                     if ctrl and vk == ord("C"):
@@ -188,4 +202,6 @@ class GlobalHooks(QThread):
                 ctypes.windll.user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         except Exception:
             pass
-        self.wait(1500)
+        # 只等一小会儿：这个调用出现在主线程里（选中控件后要立刻收尾），
+        # 等太久会让界面卡顿，也会拖慢正在派发的钩子事件
+        self.wait(600)

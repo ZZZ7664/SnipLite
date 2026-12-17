@@ -292,3 +292,90 @@ def is_descendant_point(control, x: int, y: int) -> bool:
     """point 是否落在控件矩形内（物理像素）。"""
     l, t, r, b = raw_rect(control)
     return l <= x <= r and t <= y <= b
+
+
+# ---------- 附加信息（详情面板用） ----------
+
+def process_name(hwnd: int) -> str:
+    """根据窗口句柄取进程名与 PID。"""
+    if not hwnd:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not handle:
+            return f"pid={pid.value}"
+        try:
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+            ]
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                import os as _os
+
+                return f"{_os.path.basename(buf.value)} ({pid.value})"
+            return f"pid={pid.value}"
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        return ""
+
+
+_PATTERN_IDS = [
+    (10000, "Invoke"), (10001, "Selection"), (10002, "Value"),
+    (10003, "RangeValue"), (10004, "Scroll"), (10005, "ExpandCollapse"),
+    (10006, "Grid"), (10007, "GridItem"), (10008, "SelectionItem"),
+    (10009, "Dock"), (10010, "Table"), (10011, "TableItem"),
+    (10012, "Text"), (10013, "Toggle"), (10014, "Transform"),
+    (10015, "Window"), (10017, "LegacyIAccessible"),
+]
+
+
+def patterns(control) -> list[str]:
+    """该控件支持的 UIA 模式名。"""
+    if control is None:
+        return []
+    out: list[str] = []
+    for pid, name in _PATTERN_IDS:
+        try:
+            # uiautomation 对不支持的模式返回 None，而不是抛异常
+            if control.GetPattern(pid) is not None:
+                out.append(name)
+        except Exception:
+            continue
+    return out
+
+
+def chain_text(control, depth: int = 6) -> str:
+    """把父链拼成 Path > 形式的字符串。"""
+    parts: list[str] = []
+    node = control
+    for _ in range(depth):
+        if node is None:
+            break
+        try:
+            label = node.ControlTypeName or "?"
+        except Exception:
+            label = "?"
+        try:
+            name = (node.Name or "").strip().replace("\n", " ")
+        except Exception:
+            name = ""
+        if name and len(name) <= 24:
+            parts.append(f"{label[:-7] if label.endswith('Control') else label}:{name}")
+        else:
+            parts.append(label[:-7] if label.endswith("Control") else label)
+        node = parent_of(node)
+    return " › ".join(parts)

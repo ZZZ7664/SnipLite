@@ -9,8 +9,8 @@ import asyncio
 import threading
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, Signal
+from PySide6.QtGui import QImage, QPainter
 
 _available: bool | None = None
 _language: str = ""
@@ -138,6 +138,105 @@ def _convert(result) -> OcrResult:
             pass
         lines.append(OcrLine(text=text, rect=rect))
     return OcrResult(text="\n".join(texts), lines=lines)
+
+
+def _enhance(img: QImage, times: int, scale: int) -> QImage:
+    out = QImage(img.size(), QImage.Format.Format_RGB32)
+    p = QPainter(out)
+    p.drawImage(0, 0, img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+    for _ in range(max(0, times)):
+        p.drawImage(0, 0, img)
+    p.end()
+    if scale > 1:
+        w = min(out.width() * scale, 3200)
+        h = max(1, int(round(out.height() * w / max(1, out.width()))))
+        out = out.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    return out
+
+
+def region_variants(img: QImage) -> list[QImage]:
+    """控件区域 OCR 的候选图。
+
+    控件区域往往又扁又浅（一行浅灰字、高度三十来像素），直接识别返回空。
+    实测有效的是「叠加两次自身压暗文字 + 放大」；不同区域表现不一，
+    所以准备几种组合依次重试，比单一处理稳。
+    """
+    if img is None or img.isNull():
+        return []
+    flat = min(img.width(), img.height()) < 60
+    out = [_enhance(img, 2, 2 if flat else 1)]
+    if flat:
+        out.append(_enhance(img, 2, 3))
+        out.append(_enhance(img, 3, 2))
+    out.append(img)
+    return out
+
+
+class RegionOcr(QObject):
+    """把一块区域按多套预处理依次识别，拿到文字就停；全失败给空串。"""
+
+    finished = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._variants: list[QImage] = []
+        self._idx = 0
+        self._worker = None
+
+    def start(self, img: QImage) -> None:
+        self._variants = region_variants(img)
+        self._idx = 0
+        self._step()
+
+    def _step(self) -> None:
+        if self._idx >= len(self._variants):
+            self.finished.emit("")
+            return
+        img = self._variants[self._idx]
+        self._idx += 1
+        w = OcrWorker(self)
+        w.finished.connect(self._on_result)
+        w.failed.connect(self._on_fail)
+        self._worker = w
+        if not w.recognize(img):
+            self._on_fail("unavailable")
+
+    def _on_result(self, result) -> None:
+        text = (getattr(result, "text", "") or "").strip()
+        if text:
+            self.finished.emit(text)
+        else:
+            self._step()
+
+    def _on_fail(self, _msg: str) -> None:
+        self._step()
+
+
+def prepare_region(img: QImage) -> QImage:
+    """控件区域专用的预处理。
+
+    控件区域常常又扁又浅（一行浅灰字、高度只有三十来像素），
+    直接丢给 Windows OCR 会返回空。先叠加两次自身压暗文字、拉高对比度，
+    过矮的再放大一倍，实测能把这类区域认出来。
+    """
+    if img is None or img.isNull():
+        return img
+    out = QImage(img.size(), QImage.Format.Format_RGB32)
+    p = QPainter(out)
+    p.drawImage(0, 0, img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+    p.drawImage(0, 0, img)
+    p.drawImage(0, 0, img)
+    p.end()
+    if min(out.width(), out.height()) < 60 and out.width() < 2000:
+        out = out.scaled(
+            out.width() * 2, out.height() * 2,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    return out
 
 
 class OcrWorker(QObject):
