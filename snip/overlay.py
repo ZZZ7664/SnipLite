@@ -268,6 +268,8 @@ class CaptureOverlay(QWidget):
         self._cur = QPoint()
         self._sel = QRect()
         self._cursor_pos = QPoint(-100, -100)
+        # 光标在截图中的物理像素位置（150% 等缩放下，整数逻辑坐标会丢精度）
+        self._cursor_phys = QPoint(-1, -1)
 
         self._shapes: list[Shape] = []
         self._redo: list[Shape] = []
@@ -600,16 +602,27 @@ class CaptureOverlay(QWidget):
         p.setPen(QColor("#f5f5f5"))
         p.drawText(QRectF(x, y, w, h), int(Qt.AlignmentFlag.AlignCenter), text)
 
-    def _cursor_physical(self, pos: QPoint) -> QPoint:
-        """逻辑坐标对应的物理像素（四舍五入并夹到图像范围内）。"""
+    def _cursor_physical(self, pos) -> QPoint:
+        """逻辑坐标（可为浮点 QPointF）对应的物理像素（四舍五入并夹到图像范围）。"""
         x = max(0, min(self._base.width() - 1, round(pos.x() * self._dpr)))
         y = max(0, min(self._base.height() - 1, round(pos.y() * self._dpr)))
         return QPoint(x, y)
 
+    def _current_phys(self) -> QPoint:
+        """当前光标的物理像素位置；尚未记录时由逻辑坐标换算。"""
+        if self._cursor_phys.x() >= 0 and self._cursor_phys.y() >= 0:
+            return self._cursor_phys
+        return self._cursor_physical(self._cursor_pos)
+
+    def _pixel_at_phys(self, phys: QPoint) -> QColor:
+        """取物理像素坐标处的颜色（自动夹到图像范围）。"""
+        x = max(0, min(self._base.width() - 1, phys.x()))
+        y = max(0, min(self._base.height() - 1, phys.y()))
+        return QColor(self._base.pixel(x, y))
+
     def _pixel_at(self, pos: QPoint) -> QColor:
         """取逻辑坐标 pos 处的屏幕像素颜色（自动处理 DPR 与越界）。"""
-        phys = self._cursor_physical(pos)
-        return QColor(self._base.pixel(phys.x(), phys.y()))
+        return self._pixel_at_phys(self._cursor_physical(pos))
 
     def _format_color(self, col: QColor) -> str:
         if self._color_format == "hex":
@@ -618,10 +631,11 @@ class CaptureOverlay(QWidget):
 
     def _copy_picked_color(self) -> bool:
         """C：把当前鼠标处颜色按当前格式复制到剪贴板。成功返回 True。"""
-        pos = self._cursor_pos
-        if pos.x() < 0 or pos.y() < 0:
+        if self._cursor_pos.x() < 0 or self._cursor_pos.y() < 0:
             return False
-        QApplication.clipboard().setText(self._format_color(self._pixel_at(pos)))
+        phys = self._current_phys()
+        QApplication.clipboard().setText(
+            self._format_color(self._pixel_at_phys(phys)))
         return True
 
     def _toggle_color_format(self) -> None:
@@ -634,9 +648,9 @@ class CaptureOverlay(QWidget):
 
     def _show_color_osd(self) -> None:
         text = f"颜色格式：{self._color_format.upper()}"
-        pos = self._cursor_pos
-        if pos.x() >= 0 and pos.y() >= 0:
-            text += f"    {self._format_color(self._pixel_at(pos))}"
+        if self._cursor_pos.x() >= 0 and self._cursor_pos.y() >= 0:
+            phys = self._current_phys()
+            text += f"    {self._format_color(self._pixel_at_phys(phys))}"
         self._color_osd = text
         self._color_osd_seq += 1
         seq = self._color_osd_seq
@@ -668,28 +682,42 @@ class CaptureOverlay(QWidget):
                    int(Qt.AlignmentFlag.AlignCenter), self._color_osd)
 
     def _nudge_cursor(self, dx: int, dy: int) -> None:
-        """方向键微操：移动真实鼠标指针。
+        """方向键微操：按物理像素移动真实鼠标指针（1px / Shift 10px）。
 
-        进程是 Per-Monitor V2 DPI 感知，SetCursorPos 用物理像素；
-        微操距离很短，按光标当前所在屏幕的 DPR 换算即可。
+        进程是 Per-Monitor V2 DPI 感知，GetCursorPos/SetCursorPos 都是物理坐标。
+        不能把步长乘 DPR：150% 缩放下 1*1.5 会被 round 成 2，表现为跳过一个像素。
         """
         if dx == 0 and dy == 0:
             return
+        dpr = float(self._dpr)
+        phys: QPoint | None = None
         try:
             user32 = ctypes.windll.user32
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
-            global_pos = self._rect.topLeft() + self._cursor_pos
-            screen = QGuiApplication.screenAt(global_pos)
-            dpr = float(screen.devicePixelRatio()) if screen is not None else float(self._dpr)
-            user32.SetCursorPos(
-                int(round(pt.x + dx * dpr)),
-                int(round(pt.y + dy * dpr)),
-            )
+            # 窗口物理原点（GetWindowRect 在 Per-Monitor V2 下返回物理坐标）
+            ox = oy = 0
+            try:
+                wr = wintypes.RECT()
+                user32.GetWindowRect(int(self.winId()), ctypes.byref(wr))
+                ox, oy = wr.left, wr.top
+            except Exception:
+                ox = int(round(self._rect.left() * dpr))
+                oy = int(round(self._rect.top() * dpr))
+            max_x = self._base.width() - 1
+            max_y = self._base.height() - 1
+            nx = max(0, min(max_x, pt.x - ox + dx))
+            ny = max(0, min(max_y, pt.y - oy + dy))
+            user32.SetCursorPos(ox + nx, oy + ny)
+            phys = QPoint(nx, ny)
         except Exception:
-            pass
-        # 系统鼠标移动事件异步到达，先立即更新本地状态保证跟手
-        pos = self._clamp(self._cursor_pos + QPoint(dx, dy))
+            # Win32 调用失败时退回逻辑坐标步进
+            phys = self._cursor_physical(self._cursor_pos + QPoint(dx, dy))
+
+        self._cursor_phys = phys
+        # 选区/命中仍用整数逻辑坐标；放大镜与取色使用上面的物理坐标
+        logical = QPoint(round(phys.x() / dpr), round(phys.y() / dpr))
+        pos = self._clamp(logical)
         self._cursor_pos = pos
         if self._state == "selecting":
             self._cur = pos
@@ -698,9 +726,18 @@ class CaptureOverlay(QWidget):
     def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
         if pos.x() < 0 or pos.y() < 0:
             return
+        phys = self._current_phys()
+        if phys.x() < 0 or phys.y() < 0:
+            return
+        dpr = self._dpr
         zoom = 8  # 每个屏幕物理像素放大的倍数
-        phys_span = 17  # 奇数个物理像素，中心像素正好落在放大图正中
-        img = phys_span * zoom / self._dpr  # 放大图的逻辑边长
+        # 放大图逻辑边长保持约 132；源区域取奇数个整数物理像素，保证中心对齐
+        phys_span = int(round(132.0 * dpr / zoom))
+        if phys_span % 2 == 0:
+            phys_span += 1
+        phys_span = max(9, phys_span)
+        img = phys_span * zoom / dpr
+        anchor = QPointF(phys.x() / dpr, phys.y() / dpr)
 
         # 面板尺寸：放大图 + 坐标 + 颜色行 + 两行操作提示
         pad = 9
@@ -710,21 +747,20 @@ class CaptureOverlay(QWidget):
                    + 3 + h_hint + 2 + h_hint + pad)
 
         gap = 22
-        x = pos.x() + gap
-        y = pos.y() + gap
+        x = anchor.x() + gap
+        y = anchor.y() + gap
         if x + panel_w > self.width():
-            x = pos.x() - gap - panel_w
+            x = anchor.x() - gap - panel_w
         if y + panel_h > self.height():
-            y = pos.y() - gap - panel_h
+            y = anchor.y() - gap - panel_h
         x = max(4, min(x, self.width() - panel_w - 4))
         y = max(4, min(y, self.height() - panel_h - 4))
 
         ix = x + (panel_w - img) / 2
         iy = y + pad
         # 源矩形按物理像素取整，并以光标所在像素为中心，避免小数偏移导致格子错位
-        center = self._cursor_physical(pos)
         half = (phys_span - 1) // 2
-        src = QRectF(center.x() - half, center.y() - half,
+        src = QRectF(phys.x() - half, phys.y() - half,
                      phys_span, phys_span)
         dst = QRectF(ix, iy, img, img)
 
@@ -751,7 +787,7 @@ class CaptureOverlay(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 60), 1))
         p.drawRect(dst)
 
-        col = self._pixel_at(pos)
+        col = self._pixel_at_phys(phys)
         mono = QFont("Consolas")
         mono.setPixelSize(11)
         hint_f = QFont("Microsoft YaHei UI")
@@ -761,7 +797,7 @@ class CaptureOverlay(QWidget):
         p.setFont(mono)
         p.setPen(QColor("#9a9aa0"))
         p.drawText(QRectF(x, iy + img + 5, panel_w, h_coord),
-                   int(Qt.AlignmentFlag.AlignCenter), f"({pos.x()}, {pos.y()})")
+                   int(Qt.AlignmentFlag.AlignCenter), f"({phys.x()}, {phys.y()})")
 
         # 色块 + 颜色值（整组居中）
         value = self._format_color(col)
@@ -851,8 +887,10 @@ class CaptureOverlay(QWidget):
             return
         if e.button() != Qt.MouseButton.LeftButton:
             return
-        pos = self._clamp(e.position().toPoint())
+        posf = e.position()
+        pos = self._clamp(posf.toPoint())
         self._cursor_pos = pos
+        self._cursor_phys = self._cursor_physical(posf)
         if not self._hint_rect.isNull() and self._hint_rect.contains(pos):
             # 点在提示面板上不作数，顺手把它藏掉
             if not self._hint_hidden:
@@ -905,8 +943,10 @@ class CaptureOverlay(QWidget):
         self.bar.hide()
 
     def mouseMoveEvent(self, e) -> None:
-        pos = self._clamp(e.position().toPoint())
+        posf = e.position()
+        pos = self._clamp(posf.toPoint())
         self._cursor_pos = pos
+        self._cursor_phys = self._cursor_physical(posf)
 
         # 鼠标压到左下角提示上就把它收起来
         over_hint = (not self._hint_rect.isNull()
