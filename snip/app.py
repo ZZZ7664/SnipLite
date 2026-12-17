@@ -398,23 +398,18 @@ class SnipLiteApp(QObject):
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(app_icon(), self.app)
-        self.tray.setToolTip(f"{APP_TITLE}  ({hotkey_label(self.cfg['hotkey_capture'])} 截图)")
 
         menu = QMenu()
         menu.setStyleSheet(MENU_STYLE)
 
-        def add(text: str, slot, shortcut: str = "") -> QAction:
+        def add(text: str, slot) -> QAction:
             act = QAction(text, menu)
             act.triggered.connect(slot)
             menu.addAction(act)
             return act
 
-        act_cap = add("截图", self.capture)
-        if not mouse_hotkey_name(self.cfg["hotkey_capture"]):
-            act_cap.setShortcut(QKeySequence(self.cfg["hotkey_capture"]))
-        act_pin = add("贴图到屏幕", self.pin_from_clipboard)
-        if not mouse_hotkey_name(self.cfg["hotkey_pin"]):
-            act_pin.setShortcut(QKeySequence(self.cfg["hotkey_pin"]))
+        self._act_capture = add("截图", self.capture)
+        self._act_pin = add("贴图到屏幕", self.pin_from_clipboard)
         menu.addSeparator()
         add("识别剪贴板图片文字", self.ocr_from_clipboard)
         menu.addSeparator()
@@ -425,9 +420,27 @@ class SnipLiteApp(QObject):
         add("退出", self.quit)
         self._menu = menu
 
+        self._apply_tray_hotkeys()
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _apply_tray_hotkeys(self) -> None:
+        """按当前配置刷新托盘 tooltip 与右键菜单里的快捷键显示。"""
+        cap = str(self.cfg["hotkey_capture"])
+        pin = str(self.cfg["hotkey_pin"])
+        self.tray.setToolTip(f"{APP_TITLE}  ({hotkey_label(cap)} 截图)")
+        for act, combo, base in (
+            (self._act_capture, cap, "截图"),
+            (self._act_pin, pin, "贴图到屏幕"),
+        ):
+            if mouse_hotkey_name(combo):
+                # 鼠标侧键无法用 QKeySequence 表示，直接写进菜单文字
+                act.setShortcut(QKeySequence())
+                act.setText(f"{base}（{hotkey_label(combo)}）")
+            else:
+                act.setText(base)
+                act.setShortcut(QKeySequence(combo))
 
     def _show_startup_tip(self) -> None:
         self.tray.showMessage(
@@ -439,7 +452,8 @@ class SnipLiteApp(QObject):
         )
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+        # 单击托盘图标直接截图；双击时第一次单击已触发，忽略 DoubleClick 避免重复截图
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.capture()
 
     # ---------- 热键 ----------
@@ -749,7 +763,7 @@ class SnipLiteApp(QObject):
             self._esc = None
         elif self.pins and self._esc is None:
             self._ensure_escape_watcher(True)
-        self.tray.setToolTip(f"{APP_TITLE}  ({hotkey_label(self.cfg['hotkey_capture'])} 截图)")
+        self._apply_tray_hotkeys()
         self.tray.showMessage(APP_NAME, "设置已保存。",
                               QSystemTrayIcon.MessageIcon.Information, 2000)
 
