@@ -600,11 +600,16 @@ class CaptureOverlay(QWidget):
         p.setPen(QColor("#f5f5f5"))
         p.drawText(QRectF(x, y, w, h), int(Qt.AlignmentFlag.AlignCenter), text)
 
+    def _cursor_physical(self, pos: QPoint) -> QPoint:
+        """逻辑坐标对应的物理像素（四舍五入并夹到图像范围内）。"""
+        x = max(0, min(self._base.width() - 1, round(pos.x() * self._dpr)))
+        y = max(0, min(self._base.height() - 1, round(pos.y() * self._dpr)))
+        return QPoint(x, y)
+
     def _pixel_at(self, pos: QPoint) -> QColor:
         """取逻辑坐标 pos 处的屏幕像素颜色（自动处理 DPR 与越界）。"""
-        x = max(0, min(self._base.width() - 1, int(pos.x() * self._dpr)))
-        y = max(0, min(self._base.height() - 1, int(pos.y() * self._dpr)))
-        return QColor(self._base.pixel(x, y))
+        phys = self._cursor_physical(pos)
+        return QColor(self._base.pixel(phys.x(), phys.y()))
 
     def _format_color(self, col: QColor) -> str:
         if self._color_format == "hex":
@@ -693,9 +698,9 @@ class CaptureOverlay(QWidget):
     def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
         if pos.x() < 0 or pos.y() < 0:
             return
-        img = 132
-        zoom = 8.0
-        span = img / zoom  # 逻辑像素跨度
+        zoom = 8  # 每个屏幕物理像素放大的倍数
+        phys_span = 17  # 奇数个物理像素，中心像素正好落在放大图正中
+        img = phys_span * zoom / self._dpr  # 放大图的逻辑边长
 
         # 面板尺寸：放大图 + 坐标 + 颜色行 + 两行操作提示
         pad = 9
@@ -716,11 +721,11 @@ class CaptureOverlay(QWidget):
 
         ix = x + (panel_w - img) / 2
         iy = y + pad
-        src = QRectF(
-            (pos.x() - span / 2) * self._dpr,
-            (pos.y() - span / 2) * self._dpr,
-            span * self._dpr, span * self._dpr,
-        )
+        # 源矩形按物理像素取整，并以光标所在像素为中心，避免小数偏移导致格子错位
+        center = self._cursor_physical(pos)
+        half = (phys_span - 1) // 2
+        src = QRectF(center.x() - half, center.y() - half,
+                     phys_span, phys_span)
         dst = QRectF(ix, iy, img, img)
 
         p.save()
@@ -739,7 +744,7 @@ class CaptureOverlay(QWidget):
         p.setPen(QPen(QColor(125, 180, 255, 210), 1))
         p.drawLine(QPointF(ix, cy), QPointF(ix + img, cy))
         p.drawLine(QPointF(cx, iy), QPointF(cx, iy + img))
-        cell = img / span
+        cell = zoom / self._dpr  # 单个物理像素在逻辑坐标系下的边长
         p.setPen(QPen(QColor("#ffffff"), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(QRectF(cx - cell / 2, cy - cell / 2, cell, cell))
