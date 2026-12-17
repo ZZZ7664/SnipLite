@@ -1,8 +1,9 @@
 """性能基准：遮罩重绘 / 导出耗时。"""
+import os
 import sys
 import time
 
-sys.path.insert(0, r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QPoint, QRect, QRectF
 from PySide6.QtGui import QPixmap

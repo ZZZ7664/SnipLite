@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-ROOT = r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "dist", "SnipLite.exe")
 
 u = ctypes.windll.user32

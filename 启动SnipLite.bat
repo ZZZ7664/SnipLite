@@ -2,8 +2,9 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-set PY="C:\Users\ZZZ7664\AppData\Local\Programs\Python\Python313\python.exe"
-if not exist %PY% set PY=python
+rem 优先用 py 启动器，其次退回 PATH 里的 python
+set PY=python
+where py >nul 2>nul && set PY=py -3
 
 %PY% -c "import PySide6" 2>nul
 if errorlevel 1 (

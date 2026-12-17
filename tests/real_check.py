@@ -1,13 +1,16 @@
 """真实 Windows 平台检查：字体可用性 + 真实抓屏。"""
+import os
 import sys
 
-sys.path.insert(0, r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QPoint, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from snip.overlay import grab_virtual_desktop
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 app = QApplication(sys.argv)
 
@@ -28,11 +31,11 @@ p.setFont(f)
 p.drawText(QPoint(20, 50), "中文渲染测试 SnipLite 123")
 p.drawText(QPoint(20, 110), "序号 1 2 3 矩形 椭圆")
 p.end()
-img.save(r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite\tests\out_text.png")
+img.save(os.path.join(HERE, "out_text.png"))
 
 base, rect, dpr = grab_virtual_desktop()
 print("desktop rect:", rect, "dpr:", dpr, "image:", base.width(), "x", base.height())
-ok = base.save(r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite\tests\out_screen.png")
+ok = base.save(os.path.join(HERE, "out_screen.png"))
 print("grab saved:", ok)
 
 for s in QGuiApplication.screens():

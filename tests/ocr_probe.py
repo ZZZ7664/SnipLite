@@ -1,5 +1,6 @@
 """验证 Windows 内置 OCR：QImage -> PNG 字节 -> WinRT 流 -> 识别。"""
 import asyncio
+import os
 import sys
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRectF, Qt
@@ -60,7 +61,7 @@ async def ocr_image(img: QImage) -> str:
 def main():
     app = QApplication(sys.argv)  # noqa: F841
     img = make_image()
-    out = r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite\tests\ocr_input.png"
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_input.png")
     img.save(out)
 
     print("可用语言:",

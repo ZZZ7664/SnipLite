@@ -1,7 +1,8 @@
 """验证：屏幕预览中的标注位置 == 导出图像中的标注位置（按 dpr 换算）。"""
+import os
 import sys
 
-sys.path.insert(0, r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor, QPixmap

@@ -1,5 +1,6 @@
 """验证：在 MTA 工作线程中调用 WinRT OCR（主线程保持 Qt 的 STA）。"""
 import asyncio
+import os
 import sys
 import threading
 import time
@@ -77,7 +78,7 @@ def worker(data: bytes):
 def main():
     app = QApplication(sys.argv)  # noqa: F841
     img = make_image()
-    img.save(r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite\tests\ocr_input.png")
+    img.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_input.png"))
     data = to_png_bytes(img)
 
     t = threading.Thread(target=worker, args=(data,), daemon=True)

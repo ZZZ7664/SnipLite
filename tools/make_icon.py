@@ -3,7 +3,7 @@ import os
 import struct
 import sys
 
-sys.path.insert(0, r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
@@ -52,7 +52,7 @@ def png_bytes(img: QImage) -> bytes:
 sizes = [256, 128, 64, 48, 32, 16]
 frames = [(s, png_bytes(render(s))) for s in sizes]
 
-out = os.path.join(r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite", "SnipLite.ico")
+out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "SnipLite.ico")
 header = struct.pack("<HHH", 0, 1, len(frames))
 entries = b""
 offset = 6 + 16 * len(frames)

@@ -5,8 +5,8 @@ import subprocess
 import sys
 import time
 
-ROOT = r"C:\Users\ZZZ7664\Doubao\chats\2026-12-15\new-chat-1\SnipLite"
-PY = r"C:\Users\ZZZ7664\AppData\Local\Programs\Python\Python313\python.exe"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
 sys.path.insert(0, ROOT)
 
 u = ctypes.windll.user32
