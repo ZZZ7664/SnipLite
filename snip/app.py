@@ -6,8 +6,16 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QAction, QGuiApplication, QImage, QKeySequence
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QGuiApplication,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -49,10 +57,29 @@ MENU_STYLE = (
 DIALOG_STYLE = """
 QDialog { background:#232323; }
 QLabel { color:#dcdcdc; font-size:13px; }
-QLineEdit, QSpinBox, QKeySequenceEdit {
+QLineEdit, QKeySequenceEdit {
     background:#2f2f2f; color:#f0f0f0; border:1px solid #4a4a4a;
     border-radius:5px; padding:4px 6px; min-height:22px;
 }
+/* 数字框右侧留出按钮宽度，否则输入区会盖住一半按钮，点不中 */
+QSpinBox {
+    background:#2f2f2f; color:#f0f0f0; border:1px solid #4a4a4a;
+    border-radius:5px; padding:4px 28px 4px 6px; min-height:22px;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border; width:22px; background:#45454e;
+    border-left:1px solid #4a4a4a;
+}
+QSpinBox::up-button {
+    subcontrol-position: top right; margin:1px 1px 0 0; border-top-right-radius:4px;
+    border-bottom:1px solid #4a4a4a;
+}
+QSpinBox::down-button {
+    subcontrol-position: bottom right; margin:0 1px 1px 0;
+    border-bottom-right-radius:4px; border-top:1px solid #4a4a4a;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background:#64646f; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background:#e8443a; }
 QLineEdit:focus, QSpinBox:focus, QKeySequenceEdit:focus { border-color:#e8443a; }
 QCheckBox { color:#dcdcdc; font-size:13px; }
 QPushButton {
@@ -64,11 +91,54 @@ QPushButton:default { background:#e8443a; border-color:#e8443a; }
 """
 
 
+def _draw_triangle(path: str, up: bool) -> None:
+    """画一个白色小三角存成 PNG（QSS 的 spinbox 箭头只能引用图片）。"""
+    img = QImage(24, 24, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#e6e6ea"))
+    if up:
+        pts = [QPointF(5.0, 14.5), QPointF(19.0, 14.5), QPointF(12.0, 6.5)]
+    else:
+        pts = [QPointF(5.0, 9.5), QPointF(19.0, 9.5), QPointF(12.0, 17.5)]
+    p.drawPolygon(QPolygonF(pts))
+    p.end()
+    img.save(path)
+
+
+def _spin_arrows() -> tuple[str, str]:
+    """生成数字框的上下箭头图标，返回可写进 QSS 的路径；失败返回空串。"""
+    base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "SnipLite" / "ui"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        up = base / "arrow_up.png"
+        down = base / "arrow_down.png"
+        if not up.exists() or not down.exists():
+            _draw_triangle(str(up), True)
+            _draw_triangle(str(down), False)
+        return up.as_posix(), down.as_posix()
+    except Exception:
+        return "", ""
+
+
+def dialog_style() -> str:
+    """设置对话框样式。箭头图标是运行时生成的，所以要拼进 QSS。"""
+    up, down = _spin_arrows()
+    if not up or not down:
+        return DIALOG_STYLE
+    return DIALOG_STYLE + (
+        f'QSpinBox::up-arrow {{ image:url("{up}"); width:11px; height:11px; }}'
+        f'QSpinBox::down-arrow {{ image:url("{down}"); width:11px; height:11px; }}'
+    )
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("SnipLite 设置")
-        self.setStyleSheet(DIALOG_STYLE)
+        self.setStyleSheet(dialog_style())
         self.setMinimumWidth(430)
         self.cfg = cfg
 
@@ -546,7 +616,7 @@ class SnipLiteApp(QObject):
 
         box = QMessageBox()
         box.setWindowTitle("关于 SnipLite")
-        box.setStyleSheet(DIALOG_STYLE)
+        box.setStyleSheet(dialog_style())
         box.setWindowIcon(app_icon())
         box.setText(f"<b>SnipLite {VERSION}</b><br>轻量截图 / 贴图 / 文字识别工具")
         box.setInformativeText(
@@ -581,3 +651,5 @@ class SnipLiteApp(QObject):
                 pass
         self.tray.hide()
         self.app.quit()
+
+
