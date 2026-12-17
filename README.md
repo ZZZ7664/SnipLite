@@ -22,8 +22,6 @@ pip install winrt-runtime winrt-Windows.Media.Ocr winrt-Windows.Foundation ^
 python main.py
 ```
 
-也可以直接双击 `启动SnipLite.bat`。这个脚本只会在缺少 PySide6 时自动安装 PySide6，其余依赖仍需按上面的命令装好。
-
 `PySide6` 和 `uiautomation` 是必需的，缺了程序起不来。`winrt-*` 系列只影响 OCR，没装的话文字识别相关入口会提示不可用，截图和贴图仍能正常用。
 
 启动后没有主窗口，程序缩在托盘里。第一次运行会自动生成配置文件 `%APPDATA%\SnipLite\config.json`。
