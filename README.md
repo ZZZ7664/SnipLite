@@ -198,6 +198,8 @@ python tests\bench.py                :: 性能基准
 
 ## 与 Snipaste 的差异
 
+本项目是独立实现，与 Snipaste 的作者和发行方没有任何关联，也没有使用它的程序文件、图标或文案；下面只是功能层面的客观对比，Snipaste 是其权利人持有的商标。
+
 截图、贴图、放大镜取色、八种标注、贴图缩放与透明度、托盘常驻、热键自定义这些已经对齐。多出来的是 OCR 文字识别，以及控件识别里的右键详情面板和层级切换。
 
 暂未实现：
@@ -207,3 +209,9 @@ python tests\bench.py                :: 性能基准
 - 多屏混合 DPI 下按屏独立换算（目前统一按主屏缩放比例）
 - 滚动截图、录制 GIF
 - 标注的二次编辑（画完即固定，只能撤销重画）
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
+
+第三方组件的许可证（PySide6 的 LGPL-3.0、uiautomation 的 Apache-2.0 等）以及分发打包程序时的注意事项，见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
