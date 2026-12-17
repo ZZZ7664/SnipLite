@@ -6,7 +6,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QMenu,
@@ -42,7 +41,13 @@ from .ocr_panel import OcrPanel
 from .ocr import OcrWorker
 from .overlay import CaptureOverlay, grab_virtual_desktop
 from .pin import PinWindow
-from .winutil import EscapeWatcher, HotkeyThread
+from .winutil import (
+    EscapeWatcher,
+    HotkeyThread,
+    MouseButtonHotkeys,
+    hotkey_label,
+    mouse_hotkey_name,
+)
 
 HOTKEY_CAPTURE = 1
 HOTKEY_PIN = 2
@@ -134,6 +139,98 @@ def dialog_style() -> str:
     )
 
 
+def _normalize_seq(seq: str) -> str:
+    """把 Qt 的按键名换成 parse_hotkey 认识的写法。"""
+    alias = {
+        "pgup": "PageUp", "pgdown": "PageDown", "del": "Delete", "ins": "Insert",
+        "return": "Enter", "prtsc": "PrintScreen", "space": "Space",
+        "backspace": "Backspace", "esc": "Esc",
+    }
+    out = []
+    for part in seq.split("+"):
+        out.append(alias.get(part.lower(), part))
+    return "+".join(out)
+
+
+class HotkeyEdit(QLineEdit):
+    """热键录制框：键盘组合和鼠标侧键都能录进来。
+
+    QKeySequenceEdit 存不下鼠标侧键，所以这里自己维护一个字符串值。
+    """
+
+    def __init__(self, value: str = "") -> None:
+        super().__init__()
+        self.setReadOnly(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._value = str(value or "")
+        self._capturing = False
+        self._show_value()
+
+    def value(self) -> str:
+        return self._value
+
+    def _show_value(self) -> None:
+        self.setText(hotkey_label(self._value))
+
+    def _begin(self) -> None:
+        self._capturing = True
+        self.setText("按下快捷键…")
+
+    def _finish(self, value: str | None) -> None:
+        if value:
+            self._value = value
+        self._capturing = False
+        self._show_value()
+
+    def focusInEvent(self, e) -> None:
+        super().focusInEvent(e)
+        self._begin()
+
+    def focusOutEvent(self, e) -> None:
+        if self._capturing:
+            self._capturing = False
+            self._show_value()
+        super().focusOutEvent(e)
+
+    def event(self, ev) -> bool:
+        # Tab 会被焦点切换吃掉，先在这里截下来
+        if (ev.type() == QEvent.Type.KeyPress and self._capturing
+                and ev.key() == Qt.Key.Key_Tab):
+            self._finish("Tab")
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, e) -> None:
+        if not self._capturing:
+            self._begin()
+            return
+        key = e.key()
+        if key in (Qt.Key.Key_Control, Qt.Key.Key_Shift,
+                   Qt.Key.Key_Alt, Qt.Key.Key_Meta):
+            return  # 只按了修饰键，继续等主键
+        if key == Qt.Key.Key_Escape:
+            self._finish(None)
+            return
+        seq = QKeySequence(e.keyCombination()).toString(
+            QKeySequence.SequenceFormat.PortableText
+        )
+        if not seq:
+            return
+        self._finish(_normalize_seq(seq))
+
+    def mousePressEvent(self, e) -> None:
+        super().mousePressEvent(e)
+        if not self._capturing:
+            self._begin()
+            return
+        btn = e.button()
+        if btn == Qt.MouseButton.BackButton:
+            self._finish("XButton1")
+        elif btn == Qt.MouseButton.ForwardButton:
+            self._finish("XButton2")
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -147,10 +244,8 @@ class SettingsDialog(QDialog):
         form.setSpacing(10)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
-        self.ed_capture = QKeySequenceEdit(QKeySequence(cfg["hotkey_capture"]))
-        self.ed_capture.setClearButtonEnabled(True)
-        self.ed_pin = QKeySequenceEdit(QKeySequence(cfg["hotkey_pin"]))
-        self.ed_pin.setClearButtonEnabled(True)
+        self.ed_capture = HotkeyEdit(str(cfg["hotkey_capture"]))
+        self.ed_pin = HotkeyEdit(str(cfg["hotkey_pin"]))
 
         self.ed_dir = QLineEdit(str(cfg["save_dir"]))
         btn_browse = QPushButton("浏览")
@@ -216,12 +311,15 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 12)
         lay.addLayout(form)
-        hint = QLabel("提示：截图状态下可双击复制、滚轮调整？不需要 —— 直接 Esc 退出。")
+        hint = QLabel("热键可以录键盘组合，也可以在框里直接按鼠标侧键（后退键=侧键1，前进键=侧键2）。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8a8a8a; font-size:12px; padding:0 18px;")
         lay.addWidget(hint)
         lay.addWidget(buttons)
         buttons.setContentsMargins(18, 0, 18, 0)
+        # 打开设置时别把焦点丢在热键框里，否则一按键就被录走
+        QTimer.singleShot(0, lambda: buttons.button(
+            QDialogButtonBox.StandardButton.Ok).setFocus())
 
     def _browse(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择保存目录", self.ed_dir.text())
@@ -230,8 +328,8 @@ class SettingsDialog(QDialog):
 
     def values(self) -> dict:
         return {
-            "hotkey_capture": self.ed_capture.keySequence().toString() or "F1",
-            "hotkey_pin": self.ed_pin.keySequence().toString() or "F3",
+            "hotkey_capture": self.ed_capture.value() or "F1",
+            "hotkey_pin": self.ed_pin.value() or "F3",
             "save_dir": self.ed_dir.text().strip(),
             "mosaic_block": self.sp_block.value(),
             "stroke_width": self.sp_width.value(),
@@ -255,6 +353,7 @@ class SnipLiteApp(QObject):
         self._capturing = False
         self._hidden_pins: list[PinWindow] = []
         self._hk: HotkeyThread | None = None
+        self._mhk: MouseButtonHotkeys | None = None
         self._esc: EscapeWatcher | None = None
 
         # OCR
@@ -299,7 +398,7 @@ class SnipLiteApp(QObject):
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(app_icon(), self.app)
-        self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
+        self.tray.setToolTip(f"{APP_TITLE}  ({hotkey_label(self.cfg['hotkey_capture'])} 截图)")
 
         menu = QMenu()
         menu.setStyleSheet(MENU_STYLE)
@@ -311,9 +410,11 @@ class SnipLiteApp(QObject):
             return act
 
         act_cap = add("截图", self.capture)
-        act_cap.setShortcut(QKeySequence(self.cfg["hotkey_capture"]))
+        if not mouse_hotkey_name(self.cfg["hotkey_capture"]):
+            act_cap.setShortcut(QKeySequence(self.cfg["hotkey_capture"]))
         act_pin = add("贴图到屏幕", self.pin_from_clipboard)
-        act_pin.setShortcut(QKeySequence(self.cfg["hotkey_pin"]))
+        if not mouse_hotkey_name(self.cfg["hotkey_pin"]):
+            act_pin.setShortcut(QKeySequence(self.cfg["hotkey_pin"]))
         menu.addSeparator()
         add("识别剪贴板图片文字", self.ocr_from_clipboard)
         menu.addSeparator()
@@ -331,8 +432,8 @@ class SnipLiteApp(QObject):
     def _show_startup_tip(self) -> None:
         self.tray.showMessage(
             APP_NAME,
-            f"已在后台运行。按 {self.cfg['hotkey_capture']} 开始截图（按 Tab 可切换控件识别），"
-            f"{self.cfg['hotkey_pin']} 把剪贴板图片贴到屏幕。",
+            f"已在后台运行。按 {hotkey_label(self.cfg['hotkey_capture'])} 开始截图"
+            f"（按 Tab 可切换控件识别），{hotkey_label(self.cfg['hotkey_pin'])} 把剪贴板图片贴到屏幕。",
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -345,19 +446,34 @@ class SnipLiteApp(QObject):
 
     def _start_hotkeys(self) -> None:
         self._stop_hotkeys()
-        bindings = [
-            (HOTKEY_CAPTURE, str(self.cfg["hotkey_capture"])),
-            (HOTKEY_PIN, str(self.cfg["hotkey_pin"])),
-        ]
-        self._hk = HotkeyThread(bindings)
-        self._hk.triggered.connect(self._on_hotkey)
-        self._hk.failed.connect(self._on_hotkey_failed)
-        self._hk.start()
+        bindings = []
+        mouse_bindings: dict[str, int] = {}
+        for hid, combo in ((HOTKEY_CAPTURE, str(self.cfg["hotkey_capture"])),
+                           (HOTKEY_PIN, str(self.cfg["hotkey_pin"]))):
+            name = mouse_hotkey_name(combo)
+            if name:
+                mouse_bindings[name] = hid
+            else:
+                bindings.append((hid, combo))
+        if bindings:
+            self._hk = HotkeyThread(bindings)
+            self._hk.triggered.connect(self._on_hotkey)
+            self._hk.failed.connect(self._on_hotkey_failed)
+            self._hk.start()
+        if mouse_bindings:
+            self._mhk = MouseButtonHotkeys(set(mouse_bindings))
+            self._mhk.triggered.connect(
+                lambda name: self._on_hotkey(mouse_bindings.get(name, 0))
+            )
+            self._mhk.start()
 
     def _stop_hotkeys(self) -> None:
         if self._hk is not None:
             self._hk.stop()
             self._hk = None
+        if self._mhk is not None:
+            self._mhk.stop()
+            self._mhk = None
 
     def _on_hotkey(self, hid: int) -> None:
         if hid == HOTKEY_CAPTURE:
@@ -366,8 +482,8 @@ class SnipLiteApp(QObject):
             self.pin_from_clipboard()
 
     def _on_hotkey_failed(self, ids: list) -> None:
-        names = {HOTKEY_CAPTURE: self.cfg["hotkey_capture"],
-                 HOTKEY_PIN: self.cfg["hotkey_pin"]}
+        names = {HOTKEY_CAPTURE: hotkey_label(self.cfg["hotkey_capture"]),
+                 HOTKEY_PIN: hotkey_label(self.cfg["hotkey_pin"])}
         lost = "、".join(str(names.get(i, i)) for i in ids)
         self.tray.showMessage(
             APP_NAME,
@@ -519,7 +635,7 @@ class SnipLiteApp(QObject):
         if img.isNull():
             self.tray.showMessage(
                 APP_NAME, "剪贴板里没有图片。先复制一张图，或按 "
-                          f"{self.cfg['hotkey_capture']} 截图后点“贴图”。",
+                          f"{hotkey_label(self.cfg['hotkey_capture'])} 截图后点“贴图”。",
                 QSystemTrayIcon.MessageIcon.Information, 3000,
             )
             return
@@ -633,7 +749,7 @@ class SnipLiteApp(QObject):
             self._esc = None
         elif self.pins and self._esc is None:
             self._ensure_escape_watcher(True)
-        self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
+        self.tray.setToolTip(f"{APP_TITLE}  ({hotkey_label(self.cfg['hotkey_capture'])} 截图)")
         self.tray.showMessage(APP_NAME, "设置已保存。",
                               QSystemTrayIcon.MessageIcon.Information, 2000)
 

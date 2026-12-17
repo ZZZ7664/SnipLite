@@ -282,6 +282,14 @@ class CaptureOverlay(QWidget):
         self._editor_pos = QPoint()
         self._last_global = QRect()
 
+        # 左下角快捷键提示：鼠标压上去就藏起来，避免挡住选区
+        self._hint_rect = QRect()
+        self._hint_hidden = False
+
+        # 取色器：RGB/HEX 显示格式、复制后的短暂提示
+        self._color_format = "rgb"
+        self._color_toast = ""
+
         # 控件模式（Tab 切换）：高亮与查询交给 control_overlay.ControlOverlay
         self._ctrl_mode = False
         self._ctrl_overlay = None
@@ -442,6 +450,7 @@ class CaptureOverlay(QWidget):
         if self._state == "idle":
             p.drawPixmap(full, self._dark_pm, QRectF(self._dark_pm.rect()))
             self._draw_magnifier(p, self._cursor_pos)
+            self._draw_help(p)
             return
 
         sel = self._current_sel()
@@ -471,6 +480,69 @@ class CaptureOverlay(QWidget):
             self._draw_size_hint(p, sel)
             if self._state == "selecting":
                 self._draw_magnifier(p, self._cursor_pos)
+        self._draw_help(p)
+
+    def _help_rows(self) -> list[tuple[str, str]]:
+        """左下角提示的内容：键位 + 说明，按当前状态裁剪。"""
+        rows = [("拖动", "选择截图区域"), ("Tab", "控件识别")]
+        if self._state in ("idle", "selecting"):
+            rows += [("C", "复制鼠标处颜色"), ("Shift", "切换 RGB/HEX")]
+        if self._state in ("ready", "selecting"):
+            rows += [
+                ("Ctrl+A", "整屏作为选区"),
+                ("Enter", "复制并退出"),
+                ("Ctrl+S T O", "保存 / 贴图 / 识别文字"),
+                ("方向键", "微调选区，Shift 步进 10px"),
+            ]
+        rows += [
+            ("R E A P H T M N", "矩形 椭圆 箭头 画笔 荧光笔 文字 马赛克 序号"),
+            ("Ctrl+Z", "撤销上一笔，Ctrl+Y 重做"),
+            ("Esc", "退出截图"),
+        ]
+        return rows
+
+    def _draw_help(self, p: QPainter) -> None:
+        if self._hint_hidden:
+            return  # 位置留着，鼠标离开后还要靠它判断
+        rows = self._help_rows()
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(12)
+        key_f = QFont("Consolas")
+        key_f.setPixelSize(12)
+        fm = QFontMetrics(f)
+        kfm = QFontMetrics(key_f)
+
+        pad, gap, line_h = 10, 10, 19
+        key_w = max(kfm.horizontalAdvance(k) for k, _ in rows) + 12
+        text_w = max(fm.horizontalAdvance(d) for _, d in rows)
+        w = pad * 2 + key_w + gap + text_w
+        h = pad * 2 + line_h * len(rows)
+        x = 10
+        y = self.height() - h - 10
+        if x + w > self.width() or y < 4:
+            self._hint_rect = QRect()
+            return
+        self._hint_rect = QRect(x, y, w, h)
+
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(24, 24, 24, 205))
+        p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
+        for i, (key, desc) in enumerate(rows):
+            cy = y + pad + i * line_h
+            row_w = kfm.horizontalAdvance(key) + 12
+            kr = QRectF(x + pad, cy + 1, row_w, line_h - 4)
+            p.setBrush(QColor(58, 58, 62, 235))
+            p.drawRoundedRect(kr, 3, 3)
+            p.setFont(key_f)
+            p.setPen(QColor("#f2f2f2"))
+            p.drawText(kr, int(Qt.AlignmentFlag.AlignCenter), key)
+            p.setFont(f)
+            p.setPen(QColor("#c8c8c8"))
+            p.drawText(QRectF(x + pad + key_w + gap, cy, text_w + 6, line_h),
+                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                       desc)
+        p.restore()
 
     def _draw_selection_frame(self, p: QPainter, sel: QRect) -> None:
         pen = QPen(QColor(ACCENT), 1)
@@ -517,63 +589,141 @@ class CaptureOverlay(QWidget):
         p.setPen(QColor("#f5f5f5"))
         p.drawText(QRectF(x, y, w, h), int(Qt.AlignmentFlag.AlignCenter), text)
 
+    def _pixel_at(self, pos: QPoint) -> QColor:
+        """取逻辑坐标 pos 处的屏幕像素颜色（自动处理 DPR 与越界）。"""
+        x = max(0, min(self._base.width() - 1, int(pos.x() * self._dpr)))
+        y = max(0, min(self._base.height() - 1, int(pos.y() * self._dpr)))
+        return QColor(self._base.pixel(x, y))
+
+    def _format_color(self, col: QColor) -> str:
+        if self._color_format == "hex":
+            return f"#{col.red():02X}{col.green():02X}{col.blue():02X}"
+        return f"{col.red()}, {col.green()}, {col.blue()}"
+
+    def _copy_picked_color(self) -> None:
+        """C：把当前鼠标处颜色按当前格式复制到剪贴板。"""
+        pos = self._cursor_pos
+        if pos.x() < 0 or pos.y() < 0:
+            return
+        text = self._format_color(self._pixel_at(pos))
+        QApplication.clipboard().setText(text)
+        self._color_toast = f"已复制 {text}"
+        self.update()
+        QTimer.singleShot(1400, self._clear_color_toast)
+
+    def _clear_color_toast(self) -> None:
+        if self._color_toast:
+            self._color_toast = ""
+            self.update()
+
     def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
         if pos.x() < 0 or pos.y() < 0:
             return
-        size = 132
+        img = 132
         zoom = 8.0
-        span = size / zoom  # 逻辑像素跨度
+        span = img / zoom  # 逻辑像素跨度
+
+        # 面板尺寸：放大图 + 坐标 + 颜色行 + 两行操作提示
+        pad = 9
+        h_coord, h_color, h_hint = 15, 19, 14
+        panel_w = 158
+        panel_h = (pad + img + 5 + h_coord + 2 + h_color
+                   + 3 + h_hint + 2 + h_hint + pad)
 
         gap = 22
         x = pos.x() + gap
         y = pos.y() + gap
-        if x + size > self.width():
-            x = pos.x() - gap - size
-        if y + size + 40 > self.height():
-            y = pos.y() - gap - size - 40
-        x = max(4, min(x, self.width() - size - 4))
-        y = max(4, min(y, self.height() - size - 40 - 4))
+        if x + panel_w > self.width():
+            x = pos.x() - gap - panel_w
+        if y + panel_h > self.height():
+            y = pos.y() - gap - panel_h
+        x = max(4, min(x, self.width() - panel_w - 4))
+        y = max(4, min(y, self.height() - panel_h - 4))
 
+        ix = x + (panel_w - img) / 2
+        iy = y + pad
         src = QRectF(
             (pos.x() - span / 2) * self._dpr,
             (pos.y() - span / 2) * self._dpr,
             span * self._dpr, span * self._dpr,
         )
-        dst = QRectF(x, y, size, size)
+        dst = QRectF(ix, iy, img, img)
 
         p.save()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(20, 20, 20))
-        p.drawRoundedRect(QRectF(x - 3, y - 3, size + 6, size + 46), 5, 5)
+        # 面板底
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        p.setBrush(QColor(24, 24, 26, 238))
+        p.drawRoundedRect(QRectF(x, y, panel_w, panel_h), 6, 6)
 
         # 像素块状放大
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         p.drawPixmap(dst, self._base_pm, src)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        p.setPen(QPen(QColor(ACCENT), 1))
+        # 十字准星 + 中心像素框
+        cx, cy = ix + img / 2, iy + img / 2
+        p.setPen(QPen(QColor(125, 180, 255, 210), 1))
+        p.drawLine(QPointF(ix, cy), QPointF(ix + img, cy))
+        p.drawLine(QPointF(cx, iy), QPointF(cx, iy + img))
+        cell = img / span
+        p.setPen(QPen(QColor("#ffffff"), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        cell = size / span
-        p.drawRect(QRectF(x + (size / 2) - cell / 2, y + (size / 2) - cell / 2, cell, cell))
-
-        p.setPen(QPen(QColor("#8a8a8a"), 1))
+        p.drawRect(QRectF(cx - cell / 2, cy - cell / 2, cell, cell))
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1))
         p.drawRect(dst)
 
-        # 坐标与颜色
-        col = QColor(self._base.pixel(
-            max(0, min(self._base.width() - 1, int(pos.x() * self._dpr))),
-            max(0, min(self._base.height() - 1, int(pos.y() * self._dpr))),
-        ))
-        f = QFont("Consolas")
-        f.setPixelSize(11)
-        p.setFont(f)
-        p.setPen(QColor("#dedede"))
-        line1 = f"{pos.x()},{pos.y()}"
-        line2 = f"#{col.red():02X}{col.green():02X}{col.blue():02X}"
-        p.drawText(QRectF(x, y + size + 4, size, 18),
-                   int(Qt.AlignmentFlag.AlignCenter), line1)
-        p.drawText(QRectF(x, y + size + 20, size, 18),
-                   int(Qt.AlignmentFlag.AlignCenter), line2)
+        col = self._pixel_at(pos)
+        mono = QFont("Consolas")
+        mono.setPixelSize(11)
+        hint_f = QFont("Microsoft YaHei UI")
+        hint_f.setPixelSize(10)
+
+        # 坐标
+        p.setFont(mono)
+        p.setPen(QColor("#9a9aa0"))
+        p.drawText(QRectF(x, iy + img + 5, panel_w, h_coord),
+                   int(Qt.AlignmentFlag.AlignCenter), f"({pos.x()}, {pos.y()})")
+
+        # 色块 + 颜色值（整组居中）
+        value = self._format_color(col)
+        p.setFont(mono)
+        vm = QFontMetrics(mono)
+        vw = vm.horizontalAdvance(value)
+        swatch = 13
+        group_w = swatch + 6 + vw
+        gx = x + (panel_w - group_w) / 2
+        gy = iy + img + 5 + h_coord + 2
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(gx, gy + (h_color - swatch) / 2, swatch, swatch), 2, 2)
+        p.setPen(QColor("#f2f2f2"))
+        p.drawText(QRectF(gx + swatch + 6, gy, vw + 2, h_color),
+                   int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), value)
+
+        # 操作提示
+        p.setFont(hint_f)
+        p.setPen(QColor("#8a8a90"))
+        hy = gy + h_color + 3
+        p.drawText(QRectF(x, hy, panel_w, h_hint),
+                   int(Qt.AlignmentFlag.AlignCenter), "按 C 复制颜色值")
+        p.drawText(QRectF(x, hy + h_hint + 2, panel_w, h_hint),
+                   int(Qt.AlignmentFlag.AlignCenter), "按 Shift 切换 RGB/HEX")
+
+        # 复制成功的浮动提示（面板上方或下方）
+        if self._color_toast:
+            tf = QFont("Microsoft YaHei UI")
+            tf.setPixelSize(11)
+            p.setFont(tf)
+            tw = QFontMetrics(tf).horizontalAdvance(self._color_toast)
+            pill_w, pill_h = tw + 22, 26
+            tx = x + (panel_w - pill_w) / 2
+            ty = y - pill_h - 8 if y > pill_h + 12 else y + panel_h + 8
+            p.setPen(QPen(QColor(ACCENT), 1))
+            p.setBrush(QColor(30, 30, 32, 245))
+            p.drawRoundedRect(QRectF(tx, ty, pill_w, pill_h), 5, 5)
+            p.setPen(QColor("#f2f2f2"))
+            p.drawText(QRectF(tx, ty, pill_w, pill_h),
+                       int(Qt.AlignmentFlag.AlignCenter), self._color_toast)
         p.restore()
 
     # ---------- 选区计算 ----------
@@ -639,6 +789,12 @@ class CaptureOverlay(QWidget):
             return
         pos = self._clamp(e.position().toPoint())
         self._cursor_pos = pos
+        if not self._hint_rect.isNull() and self._hint_rect.contains(pos):
+            # 点在提示面板上不作数，顺手把它藏掉
+            if not self._hint_hidden:
+                self._hint_hidden = True
+                self.update()
+            return
         if os.environ.get("SNIPLITE_DEBUG"):
             import sys as _sys
             print(f"[dbg] press local={pos.toTuple()} global={e.globalPosition().toPoint().toTuple()} "
@@ -687,6 +843,13 @@ class CaptureOverlay(QWidget):
     def mouseMoveEvent(self, e) -> None:
         pos = self._clamp(e.position().toPoint())
         self._cursor_pos = pos
+
+        # 鼠标压到左下角提示上就把它收起来
+        over_hint = (not self._hint_rect.isNull()
+                     and self._hint_rect.contains(pos))
+        if over_hint != self._hint_hidden:
+            self._hint_hidden = over_hint
+            self.update()
 
         if self._state == "selecting":
             self._cur = pos
@@ -935,6 +1098,22 @@ class CaptureOverlay(QWidget):
         if key == Qt.Key.Key_Tab and not (ctrl or bool(mods & Qt.KeyboardModifier.AltModifier)):
             if self._editor is None:
                 self.toggle_control_mode()
+            return
+
+        # 取色器：Shift 切换 RGB/HEX（只在取色阶段响应，避免和方向键步进、Shift+Z 冲突）
+        if (key == Qt.Key.Key_Shift and not ctrl
+                and not bool(mods & Qt.KeyboardModifier.AltModifier)
+                and not e.isAutoRepeat()
+                and self._state in ("idle", "selecting")):
+            self._color_format = "hex" if self._color_format == "rgb" else "rgb"
+            self.update()
+            return
+
+        # 取色器：C 复制鼠标处颜色（Ctrl+C 仍是复制选区截图，不冲突）
+        if (key == Qt.Key.Key_C and not ctrl
+                and not bool(mods & Qt.KeyboardModifier.AltModifier)
+                and self._state in ("idle", "selecting")):
+            self._copy_picked_color()
             return
 
         if key == Qt.Key.Key_Escape:

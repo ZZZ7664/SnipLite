@@ -60,6 +60,133 @@ def parse_hotkey(text: str) -> tuple[int, int]:
     return mods, vk
 
 
+# 鼠标侧键：RegisterHotKey 不支持，只能靠鼠标低级钩子监听
+MOUSE_BUTTON_ALIASES = {
+    "xbutton1": "xbutton1", "xbuttondown1": "xbutton1",
+    "mouse4": "xbutton1", "side1": "xbutton1", "back": "xbutton1",
+    "xbutton2": "xbutton2", "xbuttondown2": "xbutton2",
+    "mouse5": "xbutton2", "side2": "xbutton2", "forward": "xbutton2",
+}
+MOUSE_BUTTON_LABELS = {"xbutton1": "鼠标侧键1", "xbutton2": "鼠标侧键2"}
+
+
+def mouse_hotkey_name(text: str) -> str | None:
+    """热键文本如果是鼠标侧键，返回 'xbutton1'/'xbutton2'，否则 None。"""
+    key = str(text or "").strip().lower()
+    return MOUSE_BUTTON_ALIASES.get(key)
+
+
+def hotkey_label(text: str) -> str:
+    """给用户看的名字：鼠标侧键显示成中文，键盘组合原样返回。"""
+    m = mouse_hotkey_name(text)
+    return MOUSE_BUTTON_LABELS.get(m, str(text)) if m else str(text)
+
+
+WM_XBUTTONDOWN = 0x020B
+WH_MOUSE_LL_LOCAL = 14
+XBUTTON1 = 0x0001
+XBUTTON2 = 0x0002
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class MouseButtonHotkeys(QThread):
+    """鼠标侧键热键：低级鼠标钩子监听 XBUTTON1/2。
+
+    只有被绑定成热键的那一侧才会被吞掉，其余侧键交给系统（浏览器的前进后退照常）。
+    """
+
+    triggered = Signal(str)  # 'xbutton1' / 'xbutton2'
+
+    def __init__(self, names, parent=None):
+        super().__init__(parent)
+        self._names = {str(n).lower() for n in names}
+        self._running = True
+        self._tid = 0
+        self._hook = 0
+        self._proc_ref = None
+
+    def run(self) -> None:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int,
+                                      wintypes.WPARAM, wintypes.LPARAM)
+
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int, HOOKPROC, ctypes.c_void_p, wintypes.DWORD
+        ]
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.CallNextHookEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        ]
+        user32.CallNextHookEx.restype = ctypes.c_int
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+        ]
+        user32.GetMessageW.restype = ctypes.c_int
+        user32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+        ]
+
+        def proc(n_code, w_param, l_param):
+            try:
+                if n_code == HC_ACTION and w_param == WM_XBUTTONDOWN:
+                    ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    btn = (int(ms.mouseData) >> 16) & 0xFFFF
+                    name = "xbutton1" if btn == XBUTTON1 else (
+                        "xbutton2" if btn == XBUTTON2 else "")
+                    if name and name in self._names:
+                        self.triggered.emit(name)
+                        return 1  # 吞掉，否则浏览器会同时后退/前进
+            except Exception:
+                pass
+            return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+        self._proc_ref = HOOKPROC(proc)  # 保留引用，否则回调被回收会崩
+        self._tid = int(kernel32.GetCurrentThreadId())
+        try:
+            self._hook = user32.SetWindowsHookExW(
+                WH_MOUSE_LL_LOCAL, self._proc_ref, kernel32.GetModuleHandleW(None), 0
+            )
+        except Exception:
+            self._hook = 0
+
+        msg = wintypes.MSG()
+        while self._running:
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret in (0, -1):
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._hook:
+            try:
+                user32.UnhookWindowsHookEx(self._hook)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._running = False
+        try:
+            if self._tid:
+                ctypes.windll.user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+        self.wait(1200)
+
+
 class HotkeyThread(QThread):
     """独立线程注册全局热键并用消息循环接收 WM_HOTKEY。
 
