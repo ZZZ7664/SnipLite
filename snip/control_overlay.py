@@ -46,6 +46,7 @@ class ControlOverlay(QWidget):
     picked = Signal(QRect)      # 选中控件（矩形作为截图选区）
     dismissed = Signal()        # Tab：回到截图选区
     canceled = Signal()         # Esc：退出截图
+    select_all = Signal()       # Ctrl+A：回到截图选区并选中整屏
 
     def __init__(self, base_pm: QPixmap, dark_pm: QPixmap, rect: QRect,
                  dpr: float, parent=None) -> None:
@@ -242,6 +243,12 @@ class ControlOverlay(QWidget):
             self._pick()
         elif ctrl and vk == ord("C"):
             self._copy_text()
+        elif ctrl and vk == ord("A"):
+            # 与选区模式一致：Ctrl+A 选中整屏
+            if self._panel is not None:
+                self._close_panel()
+                return
+            self._finish("select_all")
 
     # ---------- 动作 ----------
 
@@ -256,6 +263,8 @@ class ControlOverlay(QWidget):
             self.dismissed.emit()
         elif signal_name == "canceled":
             self.canceled.emit()
+        elif signal_name == "select_all":
+            self.select_all.emit()
         self.close()
 
     def _pick(self) -> None:
@@ -439,7 +448,7 @@ class ControlOverlay(QWidget):
         p.setFont(f)
         fm = QFontMetrics(f)
         tip = ("控件模式　Tab 返回选区 · Esc 退出截图 · 单击选中　Enter 选中 · "
-               "Ctrl+C 复制文字 · 右键详情")
+               "Ctrl+C 复制文字 · Ctrl+A 全屏 · 右键详情")
         if self._hint:
             tip = f"{self._hint}　|　{tip}"
         elif message:

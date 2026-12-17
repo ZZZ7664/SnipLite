@@ -162,7 +162,7 @@ class GlobalHooks(QThread):
                     if vk == VK_RETURN:
                         self.key_down.emit(vk, ctrl)
                         return 1
-                    if ctrl and vk in (ord("S"), ord("V")):
+                    if ctrl and vk in (ord("S"), ord("V"), ord("A")):
                         self.key_down.emit(vk, ctrl)
                         return 1
             except Exception:

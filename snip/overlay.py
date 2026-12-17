@@ -341,6 +341,7 @@ class CaptureOverlay(QWidget):
         co.picked.connect(self._on_ctrl_picked)
         co.dismissed.connect(self._on_ctrl_dismissed)
         co.canceled.connect(self._on_ctrl_canceled)
+        co.select_all.connect(self._on_ctrl_select_all)
         self._ctrl_overlay = co
         co.start()
 
@@ -408,6 +409,22 @@ class CaptureOverlay(QWidget):
         self._ctrl_mode = False
         self._ctrl_overlay = None
         self._cancel()
+
+    def _on_ctrl_select_all(self) -> None:
+        """控件模式下 Ctrl+A：退回选区模式并选中整屏。"""
+        self._ctrl_mode = False
+        self._ctrl_overlay = None
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._sel = QRect(0, 0, self.width(), self.height())
+        self._state = "ready"
+        self._position_bar()
+        self.bar.show()
+        self.bar.raise_()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.update()
 
     def _clear_ctrl_hint(self) -> None:
         if time.monotonic() - self._hint_ts > 1.6:
@@ -573,21 +590,41 @@ class CaptureOverlay(QWidget):
         )
 
     def _hit_handle(self, pos: QPoint) -> str | None:
+        """命中 8 个手柄。整条边框都可拖，角点范围更大一点。"""
         sel = self._sel
         if sel.isEmpty():
             return None
-        tol = 8
+        edge, corner = 6, 11
         x1, y1, x2, y2 = sel.left(), sel.top(), sel.right(), sel.bottom()
-        cx, cy = sel.center().x(), sel.center().y()
-        tests = {
-            "tl": QPoint(x1, y1), "tm": QPoint(cx, y1), "tr": QPoint(x2, y1),
-            "ml": QPoint(x1, cy), "mr": QPoint(x2, cy),
-            "bl": QPoint(x1, y2), "bm": QPoint(cx, y2), "br": QPoint(x2, y2),
-        }
-        for mode, pt in tests.items():
-            if abs(pos.x() - pt.x()) <= tol and abs(pos.y() - pt.y()) <= tol:
-                return mode
+        dx, dy = pos.x(), pos.y()
+        near_l, near_r = abs(dx - x1) <= corner, abs(dx - x2) <= corner
+        near_t, near_b = abs(dy - y1) <= corner, abs(dy - y2) <= corner
+        if near_l and near_t:
+            return "tl"
+        if near_r and near_t:
+            return "tr"
+        if near_l and near_b:
+            return "bl"
+        if near_r and near_b:
+            return "br"
+        if x1 <= dx <= x2:
+            if abs(dy - y1) <= edge:
+                return "tm"
+            if abs(dy - y2) <= edge:
+                return "bm"
+        if y1 <= dy <= y2:
+            if abs(dx - x1) <= edge:
+                return "ml"
+            if abs(dx - x2) <= edge:
+                return "mr"
         return None
+
+    _HANDLE_CURSORS = {
+        "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
+        "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
+        "tm": Qt.CursorShape.SizeVerCursor, "bm": Qt.CursorShape.SizeVerCursor,
+        "ml": Qt.CursorShape.SizeHorCursor, "mr": Qt.CursorShape.SizeHorCursor,
+    }
 
     # ---------- 鼠标 ----------
 
@@ -617,6 +654,7 @@ class CaptureOverlay(QWidget):
             handle = self._hit_handle(pos)
             if handle:
                 self._resize_mode = handle
+                self.setCursor(self._HANDLE_CURSORS[handle])
                 self._drag_origin = pos
                 self._sel_origin = QRect(self._sel)
                 return
@@ -657,6 +695,7 @@ class CaptureOverlay(QWidget):
 
         if self._state == "ready":
             if self._resize_mode == "move":
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
                 delta = pos - self._drag_origin
                 self._sel = self._sel_origin.translated(delta)
                 self._constrain_sel_in_window()
@@ -664,6 +703,9 @@ class CaptureOverlay(QWidget):
                 self.update()
                 return
             if self._resize_mode:
+                cur = self._HANDLE_CURSORS.get(self._resize_mode)
+                if cur is not None:
+                    self.setCursor(cur)
                 self._apply_resize(pos)
                 self._position_bar()
                 self.update()
@@ -758,6 +800,7 @@ class CaptureOverlay(QWidget):
             if self._current is not None:
                 self._commit_shape()
             self._resize_mode = None
+            self._update_cursor(pos)
             self.update()
 
     def _commit_shape(self) -> None:
@@ -804,19 +847,14 @@ class CaptureOverlay(QWidget):
         self.update()
 
     def _update_cursor(self, pos: QPoint) -> None:
+        handle = self._hit_handle(pos)
+        if handle:
+            self.setCursor(self._HANDLE_CURSORS[handle])
+            return
         if self._tool:
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
-        handle = self._hit_handle(pos)
-        cursors = {
-            "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
-            "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
-            "tm": Qt.CursorShape.SizeVerCursor, "bm": Qt.CursorShape.SizeVerCursor,
-            "ml": Qt.CursorShape.SizeHorCursor, "mr": Qt.CursorShape.SizeHorCursor,
-        }
-        if handle in cursors:
-            self.setCursor(cursors[handle])
-        elif self._sel.contains(pos):
+        if self._state == "ready" and self._sel.contains(pos):
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -964,14 +1002,22 @@ class CaptureOverlay(QWidget):
             return
         super().keyPressEvent(e)
 
+    def _sync_number_counter(self) -> None:
+        """让序号计数器等于现有形状里最大的编号，撤销/重做后不会跳号。"""
+        self._number_counter = max(
+            (s.number for s in self._shapes if isinstance(s, NumberShape)), default=0
+        )
+
     def _undo_last(self) -> None:
         if self._shapes:
             self._redo.append(self._shapes.pop())
+            self._sync_number_counter()
             self.update()
 
     def _redo_last(self) -> None:
         if self._redo:
             self._shapes.append(self._redo.pop())
+            self._sync_number_counter()
             self.update()
 
     # ---------- 工具条 ----------
