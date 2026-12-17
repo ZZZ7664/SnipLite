@@ -18,6 +18,7 @@ WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
 WM_MOUSEWHEEL = 0x020A
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
@@ -124,6 +125,10 @@ class GlobalHooks(QThread):
                     elif w_param == WM_RBUTTONDOWN:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         self.right_down.emit(int(ms.pt.x), int(ms.pt.y))
+                        if self.eat_clicks:
+                            return 1
+                    elif w_param in (WM_LBUTTONUP, WM_RBUTTONUP):
+                        # 只吞按下不吞抬起，抬起会落到底下窗口，弹出它的右键菜单
                         if self.eat_clicks:
                             return 1
                     elif w_param == WM_MOUSEWHEEL:

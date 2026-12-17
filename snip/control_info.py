@@ -24,6 +24,8 @@ class ControlInfoPanel(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        # 面板上的右键不要弹菜单、也不要透过它落到下层的浏览器
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.setStyleSheet(
             """
             QWidget#panel { background: #232326; border: 1px solid #3d3d42; }

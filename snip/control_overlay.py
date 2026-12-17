@@ -44,8 +44,8 @@ class ControlOverlay(QWidget):
     """全屏控件高亮层。picked 发出的是本窗口坐标下的控件矩形。"""
 
     picked = Signal(QRect)      # 选中控件（矩形作为截图选区）
-    dismissed = Signal()        # Tab / Esc：回到截图选区
-    canceled = Signal()         # 用户要退出截图
+    dismissed = Signal()        # Tab：回到截图选区
+    canceled = Signal()         # Esc：退出截图
 
     def __init__(self, base_pm: QPixmap, dark_pm: QPixmap, rect: QRect,
                  dpr: float, parent=None) -> None:
@@ -60,6 +60,7 @@ class ControlOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.setGeometry(rect)
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
@@ -193,7 +194,8 @@ class ControlOverlay(QWidget):
             if self._panel is not None:
                 self._close_panel()
                 return
-            self._finish("dismissed")
+            # Esc = 直接退出整个截图（不再退回上层选区）
+            self._finish("canceled")
         elif vk == 0x09:  # Tab
             if self._panel is not None:
                 self._close_panel()
@@ -215,6 +217,8 @@ class ControlOverlay(QWidget):
         self.hide()
         if signal_name == "dismissed":
             self.dismissed.emit()
+        elif signal_name == "canceled":
+            self.canceled.emit()
         self.close()
 
     def _pick(self) -> None:
@@ -343,7 +347,7 @@ class ControlOverlay(QWidget):
         f.setPixelSize(12)
         p.setFont(f)
         fm = QFontMetrics(f)
-        tip = ("控件模式　Tab 返回选区 · 单击选中　Enter 选中 · "
+        tip = ("控件模式　Tab 返回选区 · Esc 退出截图 · 单击选中　Enter 选中 · "
                "Ctrl+C 复制文字 · 右键详情")
         if self._hint:
             tip = f"{self._hint}　|　{tip}"

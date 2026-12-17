@@ -287,6 +287,7 @@ class CaptureOverlay(QWidget):
         self._ctrl_overlay = None
         self._ctrl_hint = ""
         self._hint_ts = 0.0
+        self._right_pending = False
 
         self.bar = CaptureBar(str(cfg["default_color"]), self)
         self.bar.hide()
@@ -339,6 +340,7 @@ class CaptureOverlay(QWidget):
         co = ControlOverlay(self._base_pm, self._dark_pm, self._rect, self._dpr)
         co.picked.connect(self._on_ctrl_picked)
         co.dismissed.connect(self._on_ctrl_dismissed)
+        co.canceled.connect(self._on_ctrl_canceled)
         self._ctrl_overlay = co
         co.start()
 
@@ -398,8 +400,14 @@ class CaptureOverlay(QWidget):
         self.update()
 
     def _on_ctrl_dismissed(self) -> None:
-        """Tab / Esc 从控件模式退回选区模式。"""
+        """Tab 从控件模式退回选区模式。"""
         self._exit_control_mode()
+
+    def _on_ctrl_canceled(self) -> None:
+        """控件模式下 Esc：直接退出整个截图。"""
+        self._ctrl_mode = False
+        self._ctrl_overlay = None
+        self._cancel()
 
     def _clear_ctrl_hint(self) -> None:
         if time.monotonic() - self._hint_ts > 1.6:
@@ -585,7 +593,10 @@ class CaptureOverlay(QWidget):
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.RightButton:
-            self._cancel()
+            # 不在这里立刻关窗：窗口一关，这次的右键抬起就会落到底下的浏览器，
+            # 触发它的右键菜单（表现为“穿透蒙版”）。等 release 时再退出。
+            self._right_pending = True
+            e.accept()
             return
         if e.button() != Qt.MouseButton.LeftButton:
             return
@@ -709,7 +720,17 @@ class CaptureOverlay(QWidget):
         if dx or dy:
             self._sel = sel.translated(dx, dy)
 
+    def contextMenuEvent(self, e) -> None:
+        # 右键由我们自己处理，别让 Qt 把它扔给系统/父窗口
+        e.accept()
+
     def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.RightButton:
+            if self._right_pending:
+                self._right_pending = False
+                e.accept()
+                QTimer.singleShot(0, self._cancel)
+            return
         if e.button() != Qt.MouseButton.LeftButton:
             return
         pos = self._clamp(e.position().toPoint())
