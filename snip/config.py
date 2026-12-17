@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "SnipLite"
 APP_TITLE = "SnipLite 截图贴图"
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 
 CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
 CONFIG_PATH = CONFIG_DIR / "config.json"
