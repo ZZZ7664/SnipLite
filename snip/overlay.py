@@ -289,6 +289,7 @@ class CaptureOverlay(QWidget):
         # 取色器：RGB/HEX 显示格式、复制后的短暂提示
         self._color_format = "rgb"
         self._color_toast = ""
+        self._color_toast_seq = 0
 
         # 控件模式（Tab 切换）：高亮与查询交给 control_overlay.ControlOverlay
         self._ctrl_mode = False
@@ -608,11 +609,14 @@ class CaptureOverlay(QWidget):
         text = self._format_color(self._pixel_at(pos))
         QApplication.clipboard().setText(text)
         self._color_toast = f"已复制 {text}"
+        self._color_toast_seq += 1
+        seq = self._color_toast_seq
         self.update()
-        QTimer.singleShot(1400, self._clear_color_toast)
+        QTimer.singleShot(1400, lambda: self._clear_color_toast(seq))
 
-    def _clear_color_toast(self) -> None:
-        if self._color_toast:
+    def _clear_color_toast(self, seq: int) -> None:
+        # 连续复制时，只有最后一次的定时器能清掉提示
+        if seq == self._color_toast_seq and self._color_toast:
             self._color_toast = ""
             self.update()
 
