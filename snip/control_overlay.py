@@ -77,6 +77,7 @@ class ControlOverlay(QWidget):
         self._panel: ControlInfoPanel | None = None
         self._panel_ts = 0.0
         self._frozen = False
+        self._last_info_pos = (0.0, -999, -999)
         self._hint = ""
         self._hint_ts = 0.0
         self._query_ts = 0.0
@@ -151,6 +152,11 @@ class ControlOverlay(QWidget):
             self.update()
             return
         self._query_ts = now
+        self._query_at(x, y)
+        self.update()
+
+    def _query_at(self, x: int, y: int) -> None:
+        """按物理坐标取控件并刷新当前高亮（父链 + 详情）。"""
         control = uia.control_at(x, y)
         if control is None:
             self._chain = []
@@ -160,7 +166,6 @@ class ControlOverlay(QWidget):
             self._chain = uia.chain_of(control, 10)
             self._idx = 0
             self._refresh()
-        self.update()
 
     def _on_wheel(self, delta: int) -> None:
         if self._done or not self._chain or self._frozen:
@@ -200,12 +205,24 @@ class ControlOverlay(QWidget):
         if self._panel is not None:
             if self._in_panel(x, y):
                 return
+            # 面板开着又在别处右键：直接钉到新控件上，而不是只把面板关掉
             self._close_panel()
+        # 同一次右键有时会到达两次，按「时间+位置」去重，快速换位置右键不受影响
+        now = time.monotonic()
+        t0, lx, ly = self._last_info_pos
+        if now - t0 < 0.15 and abs(x - lx) <= 5 and abs(y - ly) <= 5:
             return
-        # 右键可能在极短时间内到达两次，按钮抬起前后各一次，做点防抖
-        if time.monotonic() - self._panel_ts < 0.25:
-            return
+        self._last_info_pos = (now, x, y)
+        # 已经查过且这个点就在当前高亮控件里，就不用再查（首次查询浏览器可达 1 秒以上）
+        if not self._info_covers(x, y):
+            self._query_at(x, y)
         self._show_info(x, y)
+
+    def _info_covers(self, x: int, y: int) -> bool:
+        r = self._info.rect
+        if not r or r[2] <= r[0] or r[3] <= r[1]:
+            return False
+        return r[0] <= x <= r[2] and r[1] <= y <= r[3]
 
     def _on_key(self, vk: int, ctrl: bool) -> None:
         if self._done:
@@ -331,7 +348,7 @@ class ControlOverlay(QWidget):
         if self._hooks is not None:
             self._hooks.eat_clicks = False
         panel = ControlInfoPanel(self._chain[self._idx], self._info,
-                                 region_img=self._region_image())
+                                 region_getter=self._region_image)
         panel.closed.connect(self._on_info_closed)
         self._panel = panel
         self._frozen = True

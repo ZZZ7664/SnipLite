@@ -17,7 +17,8 @@ class ControlInfoPanel(QWidget):
     closed = Signal()
 
     def __init__(self, control, info: uia.ControlInfo,
-                 region_img: QImage | None = None, parent=None) -> None:
+                 region_img: QImage | None = None,
+                 region_getter=None, parent=None) -> None:
         super().__init__(parent)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -161,6 +162,19 @@ class ControlInfoPanel(QWidget):
         foot.insertWidget(2, self._ocr_btn)
         self._worker = None
         self._region_img = region_img
+        # 区域图按需裁：面板要第一时间出现，裁图留给点「识别区域文字」时再做
+        self._region_getter = region_getter
+
+    def _region(self) -> QImage | None:
+        if self._region_img is not None:
+            return self._region_img
+        if self._region_getter is None:
+            return None
+        try:
+            self._region_img = self._region_getter()
+        except Exception:
+            self._region_img = None
+        return self._region_img
 
     # ---------- 异步补全 ----------
 
@@ -190,7 +204,8 @@ class ControlInfoPanel(QWidget):
     def _start_ocr(self) -> None:
         from .ocr import RegionOcr
 
-        if self._region_img is None or self._region_img.isNull():
+        img = self._region()
+        if img is None or img.isNull():
             self._stat.setText("没有可识别的画面")
             return
         self._ocr_btn.setEnabled(False)
@@ -199,7 +214,7 @@ class ControlInfoPanel(QWidget):
         ro = RegionOcr(self)
         ro.finished.connect(self._on_ocr_done)
         self._worker = ro
-        ro.start(self._region_img)
+        ro.start(img)
 
     def _on_ocr_done(self, text: str) -> None:
         text = (text or "").strip()

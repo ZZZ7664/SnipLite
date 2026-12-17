@@ -268,6 +268,32 @@ class SnipLiteApp(QObject):
         self._start_hotkeys()
         if self.cfg["show_hotkey_tip"]:
             QTimer.singleShot(600, self._show_startup_tip)
+        # 控件详情面板第一次 show 要 1 秒多（QSS + 字体 + 原生窗口的首次初始化），
+        # 放到启动后空闲时预热一次，右键才不会等
+        QTimer.singleShot(3000, self._warmup_control_panel)
+
+    def _warmup_control_panel(self) -> None:
+        """静默预热：UIA 首次查询 + 详情面板首次显示。"""
+        try:
+            from . import uia as _uia
+
+            _uia.available()
+            _uia.control_at(0, 0)
+        except Exception:
+            pass
+        try:
+            from .control_info import ControlInfoPanel
+            from . import uia as _uia
+
+            info = _uia.ControlInfo(control_type="WarmupControl")
+            panel = ControlInfoPanel(None, info)
+            panel.setWindowOpacity(0.0)
+            panel.move(-20000, -20000)
+            panel.show()
+            QTimer.singleShot(400, panel.close)
+            QTimer.singleShot(800, panel.deleteLater)
+        except Exception:
+            pass
 
     # ---------- 托盘 ----------
 
