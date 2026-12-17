@@ -248,9 +248,7 @@ class SnipLiteApp(QObject):
     # ---------- 热键 ----------
 
     def _start_hotkeys(self) -> None:
-        if self._hk is not None:
-            self._hk.stop()
-            self._hk = None
+        self._stop_hotkeys()
         bindings = [
             (HOTKEY_CAPTURE, str(self.cfg["hotkey_capture"])),
             (HOTKEY_PIN, str(self.cfg["hotkey_pin"])),
@@ -259,6 +257,11 @@ class SnipLiteApp(QObject):
         self._hk.triggered.connect(self._on_hotkey)
         self._hk.failed.connect(self._on_hotkey_failed)
         self._hk.start()
+
+    def _stop_hotkeys(self) -> None:
+        if self._hk is not None:
+            self._hk.stop()
+            self._hk = None
 
     def _on_hotkey(self, hid: int) -> None:
         if hid == HOTKEY_CAPTURE:
@@ -513,21 +516,30 @@ class SnipLiteApp(QObject):
                                   QSystemTrayIcon.MessageIcon.Information, 3000)
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            for k, v in dlg.values().items():
-                self.cfg[k] = v
-            self.cfg.save()
-            ensure_save_dir(self.cfg)
+        # 改热键前先注销全局热键：否则在输入框里按旧组合键会直接触发截图/贴图
+        self._stop_hotkeys()
+        accepted = False
+        try:
+            dlg = SettingsDialog(self.cfg)
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            # 不论确定还是取消，都要把热键恢复回来
             self._start_hotkeys()
-            if self._esc is not None and not bool(self.cfg.get("escape_global", True)):
-                self._esc.stop()
-                self._esc = None
-            elif self.pins and self._esc is None:
-                self._ensure_escape_watcher(True)
-            self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
-            self.tray.showMessage(APP_NAME, "设置已保存。",
-                                  QSystemTrayIcon.MessageIcon.Information, 2000)
+        if not accepted:
+            return
+        for k, v in dlg.values().items():
+            self.cfg[k] = v
+        self.cfg.save()
+        ensure_save_dir(self.cfg)
+        self._start_hotkeys()
+        if self._esc is not None and not bool(self.cfg.get("escape_global", True)):
+            self._esc.stop()
+            self._esc = None
+        elif self.pins and self._esc is None:
+            self._ensure_escape_watcher(True)
+        self.tray.setToolTip(f"{APP_TITLE}  ({self.cfg['hotkey_capture']} 截图)")
+        self.tray.showMessage(APP_NAME, "设置已保存。",
+                              QSystemTrayIcon.MessageIcon.Information, 2000)
 
     def show_about(self) -> None:
         from PySide6.QtWidgets import QMessageBox
