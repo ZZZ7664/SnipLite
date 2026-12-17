@@ -350,8 +350,9 @@ def patterns(control) -> list[str]:
     out: list[str] = []
     for pid, name in _PATTERN_IDS:
         try:
-            control.GetPattern(pid)
-            out.append(name)
+            # uiautomation 对不支持的模式返回 None，而不是抛异常
+            if control.GetPattern(pid) is not None:
+                out.append(name)
         except Exception:
             continue
     return out

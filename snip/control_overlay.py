@@ -236,10 +236,46 @@ class ControlOverlay(QWidget):
         self.picked.emit(r)
         self.close()
 
+    def _region_image(self) -> QImage | None:
+        """把当前控件矩形从原始截图里裁出来（物理像素），供 OCR 用。"""
+        info = self._info
+        if info.width <= 0 or info.height <= 0 or self._base_pm.isNull():
+            return None
+        dpr = self._dpr or 1.0
+        x = int(round(info.rect[0])) - int(round(self._rect.x() * dpr))
+        y = int(round(info.rect[1])) - int(round(self._rect.y() * dpr))
+        w = int(round(info.width))
+        h = int(round(info.height))
+        pw, ph = self._base_pm.width(), self._base_pm.height()
+        if x < 0:
+            w += x
+            x = 0
+        if y < 0:
+            h += y
+            y = 0
+        w = min(w, pw - x)
+        h = min(h, ph - y)
+        if w < 2 or h < 2:
+            return None
+        return self._base_pm.copy(x, y, w, h).toImage()
+
     def _copy_text(self) -> None:
         text = (self._info.text or "").strip()
         if not text:
-            self._pick()   # 没有可读文字，就把这块区域交回截图
+            # 分组/面板这类容器自身没有文本，改认这一块画面
+            img = self._region_image()
+            if img is None:
+                self._pick()
+                return
+            self._hint = "该控件没有可读文本，正在识别区域…"
+            self._hint_ts = time.monotonic()
+            self.update()
+            from .ocr import RegionOcr
+
+            ro = RegionOcr(self)
+            ro.finished.connect(self._on_ctrl_ocr)
+            self._ocr_worker = ro
+            ro.start(img)
             return
         QApplication.clipboard().setText(text)
         head = text.replace("\n", " ")[:24]
@@ -247,6 +283,20 @@ class ControlOverlay(QWidget):
         self._hint_ts = time.monotonic()
         self.update()
         QTimer.singleShot(2000, self._clear_hint)
+
+    def _on_ctrl_ocr(self, text: str) -> None:
+        if self._done:
+            return
+        text = (text or "").strip()
+        if not text:
+            self._hint = "这块区域没识别到文字"
+        else:
+            QApplication.clipboard().setText(text)
+            head = text.replace("\n", " ")[:24]
+            self._hint = f"已识别并复制 {len(text)} 字符：{head}"
+        self._hint_ts = time.monotonic()
+        self.update()
+        QTimer.singleShot(2600, self._clear_hint)
 
     def _clear_hint(self) -> None:
         if self._done:
@@ -260,7 +310,8 @@ class ControlOverlay(QWidget):
             return
         if self._hooks is not None:
             self._hooks.eat_clicks = False
-        panel = ControlInfoPanel(self._chain[self._idx], self._info)
+        panel = ControlInfoPanel(self._chain[self._idx], self._info,
+                                 region_img=self._region_image())
         panel.closed.connect(self._on_info_closed)
         self._panel = panel
         gp = QPoint(int(round(phys_x / self._dpr)), int(round(phys_y / self._dpr)))
