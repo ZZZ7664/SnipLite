@@ -491,14 +491,20 @@ class CaptureOverlay(QWidget):
         if self._state in ("idle", "selecting", "ready"):
             rows += [("C", "复制鼠标处颜色并退出")]
         if self._state in ("idle", "selecting"):
-            rows += [("Shift", "切换 RGB/HEX")]
+            rows += [
+                ("Shift", "切换 RGB/HEX"),
+                ("方向键", "移动鼠标，Shift 步进 10px"),
+            ]
         if self._state in ("ready", "selecting"):
             rows += [
                 ("Ctrl+A", "整屏作为选区"),
                 ("Enter", "复制并退出"),
                 ("Ctrl+S T O", "保存 / 贴图 / 识别文字"),
-                ("方向键", "微调选区，Shift 步进 10px"),
             ]
+            if self._state == "ready":
+                rows += [("方向键", "微调选区，Shift 步进 10px")]
+            else:
+                rows += [("方向键", "移动鼠标/选区终点，Shift 10px")]
         rows += [
             ("R E A P H T M N", "矩形 椭圆 箭头 画笔 荧光笔 文字 马赛克 序号"),
             ("Ctrl+Z", "撤销上一笔，Ctrl+Y 重做"),
@@ -655,6 +661,34 @@ class CaptureOverlay(QWidget):
         p.setPen(QColor("#f2f2f2"))
         p.drawText(QRectF(x, y, w, h),
                    int(Qt.AlignmentFlag.AlignCenter), self._color_osd)
+
+    def _nudge_cursor(self, dx: int, dy: int) -> None:
+        """方向键微操：移动真实鼠标指针。
+
+        进程是 Per-Monitor V2 DPI 感知，SetCursorPos 用物理像素；
+        微操距离很短，按光标当前所在屏幕的 DPR 换算即可。
+        """
+        if dx == 0 and dy == 0:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            global_pos = self._rect.topLeft() + self._cursor_pos
+            screen = QGuiApplication.screenAt(global_pos)
+            dpr = float(screen.devicePixelRatio()) if screen is not None else float(self._dpr)
+            user32.SetCursorPos(
+                int(round(pt.x + dx * dpr)),
+                int(round(pt.y + dy * dpr)),
+            )
+        except Exception:
+            pass
+        # 系统鼠标移动事件异步到达，先立即更新本地状态保证跟手
+        pos = self._clamp(self._cursor_pos + QPoint(dx, dy))
+        self._cursor_pos = pos
+        if self._state == "selecting":
+            self._cur = pos
+        self.update()
 
     def _draw_magnifier(self, p: QPainter, pos: QPoint) -> None:
         if pos.x() < 0 or pos.y() < 0:
@@ -1201,14 +1235,18 @@ class CaptureOverlay(QWidget):
             self._finish("copy")
             return
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            step = 10 if shift else 1
+            dx = -step if key == Qt.Key.Key_Left else step if key == Qt.Key.Key_Right else 0
+            dy = -step if key == Qt.Key.Key_Up else step if key == Qt.Key.Key_Down else 0
             if self._state == "ready":
-                step = 10 if shift else 1
-                dx = -step if key == Qt.Key.Key_Left else step if key == Qt.Key.Key_Right else 0
-                dy = -step if key == Qt.Key.Key_Up else step if key == Qt.Key.Key_Down else 0
                 self._sel = self._sel.translated(dx, dy)
                 self._constrain_sel_in_window()
                 self._position_bar()
                 self.update()
+            elif (self._state in ("idle", "selecting")
+                  and self._editor is None and not self._ctrl_mode):
+                # 未拖出选区 / 正在拖选时，方向键移动真实鼠标，放大镜和选区终点跟随
+                self._nudge_cursor(dx, dy)
             return
         super().keyPressEvent(e)
 
